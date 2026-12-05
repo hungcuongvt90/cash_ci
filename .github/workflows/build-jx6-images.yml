@@ -13,9 +13,9 @@ on:
         required: true
         type: choice
         options:
-          - x64
           - rust
-        default: x64
+          - x64
+        default: rust
       WEB_STACK:
         description: Web play streaming stack to build
         required: true
@@ -222,7 +222,12 @@ jobs:
             fi
           fi
           if [[ "${build_admin}" == "true" ]]; then
-            test -f source/docker/admin/Dockerfile
+            if [[ "${REQUEST_SERVER_STACK}" == "rust" ]]; then
+              test -f source/rust-backend/Dockerfile.rust
+              grep -qE '^FROM .* AS rust-admin-runtime$' source/rust-backend/Dockerfile.rust
+            else
+              test -f source/docker/admin/Dockerfile
+            fi
           fi
           if [[ "${build_web_gateway}" == "true" ]]; then
             test -f source/web-port/cloud/gateway/Dockerfile
@@ -345,7 +350,11 @@ jobs:
           fi
 
           if [[ "${BUILD_ADMIN}" == "true" ]]; then
-            build_and_push "admin" "jx6-admin" "source/docker/admin/Dockerfile" "source/docker/admin" "" "admin"
+            if [[ "${SERVER_STACK}" == "rust" ]]; then
+              build_and_push "admin (rust)" "jx6-admin-rust" "source/rust-backend/Dockerfile.rust" "source" "rust-admin-runtime" "admin-rust"
+            else
+              build_and_push "admin (x64)" "jx6-admin" "source/docker/admin/Dockerfile" "source/docker/admin" "" "admin"
+            fi
           fi
 
           if [[ "${BUILD_WEB_GATEWAY}" == "true" ]]; then
