@@ -1,0 +1,669 @@
+name: JX6 Native Clients
+
+run-name: >-
+  clients / ${{ inputs.TARGETS }} / ${{ inputs.REQUEST_ID }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      SOURCE_REPO:
+        description: Private source repository in owner/repository form
+        required: true
+        type: string
+        default: hungcuongvt90/jx6_linux
+      BRANCH:
+        description: Branch, tag, or commit to build
+        required: true
+        type: string
+        default: x64
+      SOURCE_SHA:
+        description: Expected 40-character SHA checked out by Jenkins
+        required: true
+        type: string
+      TARGETS:
+        description: Comma-separated client targets (macos-universal-dmg,rust-win64,x64-win64-release,x64-win64-debug,rust-linux64)
+        required: true
+        type: string
+        default: macos-universal-dmg,rust-win64,x64-win64-release
+      INCLUDE_SYNC_OVERLAY:
+        description: Bundle sync/ overrides inside packaged client archives
+        required: true
+        type: boolean
+        default: true
+      DEFAULT_SERVER_ADDR:
+        description: Default Bishop host:port embedded into thin macOS DMG and Rust client instructions
+        required: true
+        type: string
+        default: 103.199.16.63:5622
+      ASSET_CDN_URL:
+        description: Public R2 Asset CDN base URL for thin client auto-download
+        required: true
+        type: string
+        default: https://jxasset-vn.ngudoc.com
+      MACOSX_DEPLOYMENT_TARGET:
+        description: Minimum macOS version (LSMinimumSystemVersion) for Universal macOS build
+        required: true
+        type: string
+        default: "11.0"
+      REQUEST_ID:
+        description: Jenkins correlation/build identifier
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: jx6-clients-${{ inputs.BRANCH }}
+  cancel-in-progress: false
+
+jobs:
+  # ── 1. macOS ARM64 + Intel x86_64 slices built simultaneously in parallel ──
+  build-macos-slice:
+    if: ${{ contains(format(',{0},', inputs.TARGETS), ',macos-universal-dmg,') }}
+    name: Build macOS Rust slice (${{ matrix.arch }})
+    runs-on: macos-15
+    timeout-minutes: 45
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-apple-darwin
+          - arch: intel
+            target: x86_64-apple-darwin
+    steps:
+      - name: Validate token and mask private source inputs
+        shell: bash
+        env:
+          SOURCE_REPO_READ_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          REQUEST_SOURCE_REPO: ${{ inputs.SOURCE_REPO }}
+          EXPECTED_SOURCE_SHA: ${{ inputs.SOURCE_SHA }}
+        run: |
+          set -euo pipefail
+          echo "::add-mask::${REQUEST_SOURCE_REPO}"
+          [[ -n "${SOURCE_REPO_READ_TOKEN}" ]] || { echo "Missing SOURCE_REPO_READ_TOKEN" >&2; exit 1; }
+          [[ "${EXPECTED_SOURCE_SHA}" =~ ^[0-9a-f]{40}$ ]] || { echo "Invalid SOURCE_SHA" >&2; exit 1; }
+
+      - name: Checkout private source (sparse ASCII client paths for APFS safety)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.SOURCE_REPO }}
+          ref: ${{ inputs.BRANCH }}
+          token: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            rust-client
+            auto64
+            sync
+
+      - name: Verify checked-out revision
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.SOURCE_SHA }}
+        run: |
+          set -euo pipefail
+          actual="$(git -C source rev-parse HEAD)"
+          if [[ "${actual}" != "${EXPECTED_SOURCE_SHA}" ]]; then
+            echo "Revision mismatch" >&2
+            exit 1
+          fi
+
+      - name: Setup Rust 1.100.0 + target ${{ matrix.target }}
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts (${{ matrix.arch }})
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source/rust-client
+          key: jx6-macos-${{ matrix.arch }}
+
+      - name: Compile jx-client-app & jx_asset_sync (${{ matrix.target }})
+        shell: bash
+        env:
+          MACOSX_DEPLOYMENT_TARGET: ${{ inputs.MACOSX_DEPLOYMENT_TARGET }}
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path source/rust-client/Cargo.toml --release --locked \
+            --target "${{ matrix.target }}" \
+            -p jx-client-app --bin jx-client-app \
+            -p jx-pak-assets --bin jx_asset_sync
+
+          mkdir -p slice-out
+          cp "source/rust-client/target/${{ matrix.target }}/release/jx-client-app" slice-out/jx-client-app
+          cp "source/rust-client/target/${{ matrix.target }}/release/jx_asset_sync" slice-out/jx_asset_sync
+          chmod 0755 slice-out/jx-client-app slice-out/jx_asset_sync
+          lipo -info slice-out/jx-client-app slice-out/jx_asset_sync
+
+      - name: Upload temporary macOS slice (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
+        with:
+          name: tmp-macos-slice-${{ matrix.arch }}
+          path: slice-out/*
+          retention-days: 1
+
+  # ── 2. Combine arm64 + Intel into ONE Universal thin DMG ───────────────────
+  package-macos-dmg:
+    if: ${{ contains(format(',{0},', inputs.TARGETS), ',macos-universal-dmg,') }}
+    needs: [build-macos-slice]
+    name: Package macOS Universal Thin DMG (arm64 + Intel)
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - name: Mask private source inputs
+        shell: bash
+        env:
+          REQUEST_SOURCE_REPO: ${{ inputs.SOURCE_REPO }}
+        run: echo "::add-mask::${REQUEST_SOURCE_REPO}"
+
+      - name: Checkout packaging script & sync/ (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.SOURCE_REPO }}
+          ref: ${{ inputs.BRANCH }}
+          token: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            rust-client/scripts
+            sync
+
+      - name: Download ARM64 and Intel slices
+        uses: actions/download-artifact@v4
+        with:
+          pattern: tmp-macos-slice-*
+          path: slices
+
+      - name: Merge slices with lipo & build thin JX6-Client-macOS.dmg
+        shell: bash
+        env:
+          DEFAULT_SERVER: ${{ inputs.DEFAULT_SERVER_ADDR }}
+          ASSET_CDN_URL: ${{ inputs.ASSET_CDN_URL }}
+          MIN_MACOS: ${{ inputs.MACOSX_DEPLOYMENT_TARGET }}
+          INCLUDE_SYNC: ${{ inputs.INCLUDE_SYNC_OVERLAY }}
+        run: |
+          set -euo pipefail
+          mkdir -p universal out
+
+          lipo -create \
+            slices/tmp-macos-slice-arm64/jx-client-app \
+            slices/tmp-macos-slice-intel/jx-client-app \
+            -output universal/jx-client-app
+          lipo -create \
+            slices/tmp-macos-slice-arm64/jx_asset_sync \
+            slices/tmp-macos-slice-intel/jx_asset_sync \
+            -output universal/jx_asset_sync
+          chmod 0755 universal/jx-client-app universal/jx_asset_sync
+          strip -x universal/jx-client-app universal/jx_asset_sync || true
+
+          lipo -info universal/jx-client-app | tee /dev/stderr | grep -q 'x86_64'
+          lipo -info universal/jx-client-app | grep -q 'arm64'
+          lipo -info universal/jx_asset_sync | tee /dev/stderr | grep -q 'x86_64'
+          lipo -info universal/jx_asset_sync | grep -q 'arm64'
+
+          SYNC_ARG=(--sync-dir source/sync)
+          if [[ "${INCLUDE_SYNC}" != "true" ]]; then
+            mkdir -p empty-sync
+            SYNC_ARG=(--sync-dir empty-sync)
+          fi
+
+          chmod +x source/rust-client/scripts/package_macos_dmg.sh
+          source/rust-client/scripts/package_macos_dmg.sh \
+            --mode thin \
+            --skip-build \
+            --bin-path "$(pwd)/universal/jx-client-app" \
+            --sync-bin-path "$(pwd)/universal/jx_asset_sync" \
+            "${SYNC_ARG[@]}" \
+            --server "${DEFAULT_SERVER}" \
+            --cdn-url "${ASSET_CDN_URL}" \
+            --min-macos "${MIN_MACOS}" \
+            --out "$(pwd)/out/JX6-Client-macOS.dmg"
+
+          ls -lh out/JX6-Client-macOS.dmg
+
+      - name: Upload final Universal macOS DMG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jx6-macos-universal-dmg
+          path: out/JX6-Client-macOS.dmg
+          retention-days: 1
+
+      - name: Cleanup intermediate slice artifacts immediately
+        if: always()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            const { data } = await github.rest.actions.listWorkflowRunArtifacts({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              run_id: context.runId,
+              per_page: 100,
+            });
+            for (const artifact of data.artifacts) {
+              if (artifact.name.startsWith('tmp-macos-slice-')) {
+                await github.rest.actions.deleteArtifact({
+                  owner: context.repo.owner,
+                  repo: context.repo.repo,
+                  artifact_id: artifact.id,
+                });
+                core.info(`Deleted intermediate artifact ${artifact.name} (${artifact.id})`);
+              }
+            }
+
+  # ── 3. Native Rust Windows x64 thin client (parallel on ubuntu-24.04) ──────
+  build-win64-rust:
+    if: ${{ contains(format(',{0},', inputs.TARGETS), ',rust-win64,') }}
+    name: Build Rust Windows x64 Client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Mask private source inputs
+        shell: bash
+        env:
+          REQUEST_SOURCE_REPO: ${{ inputs.SOURCE_REPO }}
+        run: echo "::add-mask::${REQUEST_SOURCE_REPO}"
+
+      - name: Checkout private source (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.SOURCE_REPO }}
+          ref: ${{ inputs.BRANCH }}
+          token: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            rust-client
+            auto64
+            sync
+
+      - name: Verify checked-out revision
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.SOURCE_SHA }}
+        run: |
+          set -euo pipefail
+          [[ "$(git -C source rev-parse HEAD)" == "${EXPECTED_SOURCE_SHA}" ]] || exit 1
+
+      - name: Install MinGW-w64 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+            g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 zip file
+          sudo update-alternatives --set x86_64-w64-mingw32-gcc /usr/bin/x86_64-w64-mingw32-gcc-posix
+          sudo update-alternatives --set x86_64-w64-mingw32-g++ /usr/bin/x86_64-w64-mingw32-g++-posix
+
+      - name: Setup Rust 1.100.0 + x86_64-pc-windows-gnu
+        uses: dtolnay/rust-toolchain@1.100.0
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Cache Cargo artifacts (win64)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source/rust-client
+          key: jx6-rust-win64
+
+      - name: Build & package JX6-Rust-Client-win64.zip
+        shell: bash
+        env:
+          INCLUDE_SYNC: ${{ inputs.INCLUDE_SYNC_OVERLAY }}
+          DEFAULT_SERVER: ${{ inputs.DEFAULT_SERVER_ADDR }}
+          ASSET_CDN_URL: ${{ inputs.ASSET_CDN_URL }}
+        run: |
+          set -euo pipefail
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc \
+            cargo build --manifest-path source/rust-client/Cargo.toml --release --locked \
+              --target x86_64-pc-windows-gnu \
+              -p jx-client-app --bin jx-client-app \
+              -p jx-pak-assets --bin jx_asset_sync
+
+          mkdir -p stage/JX6-Rust-Client-win64 out
+          cp source/rust-client/target/x86_64-pc-windows-gnu/release/jx-client-app.exe stage/JX6-Rust-Client-win64/
+          cp source/rust-client/target/x86_64-pc-windows-gnu/release/jx_asset_sync.exe stage/JX6-Rust-Client-win64/
+          x86_64-w64-mingw32-strip --strip-unneeded \
+            stage/JX6-Rust-Client-win64/jx-client-app.exe \
+            stage/JX6-Rust-Client-win64/jx_asset_sync.exe
+          file stage/JX6-Rust-Client-win64/jx-client-app.exe | grep -q 'PE32+ executable'
+
+          if [[ "${INCLUDE_SYNC}" == "true" && -d source/sync ]]; then
+            python3 - source/sync stage/JX6-Rust-Client-win64/sync <<'PY'
+          import shutil, sys
+          from pathlib import Path
+          src_root, dst_root = Path(sys.argv[1]), Path(sys.argv[2])
+          for p in src_root.rglob("*"):
+              if p.is_file() and p.relative_to(src_root).as_posix().casefold() != "readme.md":
+                  rel = p.relative_to(src_root)
+                  (dst_root / rel).parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(p, dst_root / rel)
+          PY
+          fi
+
+          SERVER_HOST="${DEFAULT_SERVER%:*}"
+          SERVER_PORT="${DEFAULT_SERVER##*:}"
+          if [[ "${SERVER_HOST}" == "${SERVER_PORT}" ]]; then
+            SERVER_PORT="5622"
+          fi
+
+          cat > stage/JX6-Rust-Client-win64/jx6_client.ini <<EOF
+          ; JX6 Native Rust Client Configuration
+          [Server]
+          Name=Vo Lam Truyen Ky
+          Address=${SERVER_HOST}
+          Port=${SERVER_PORT}
+          EOF
+
+          python3 - stage/JX6-Rust-Client-win64/Play_JX6.bat "${DEFAULT_SERVER}" "${ASSET_CDN_URL}" <<'PY'
+          import sys
+          from pathlib import Path
+
+          out_path = Path(sys.argv[1])
+          server_addr = sys.argv[2]
+          cdn_url = sys.argv[3]
+          bat = (
+              "@echo off\r\n"
+              "setlocal\r\n"
+              "cd /d \"%~dp0\"\r\n"
+              "set \"DATA_DIR=%~dp0Client\"\r\n"
+              "if not defined JX6_ASSET_CDN_URL set \"JX6_ASSET_CDN_URL=" + cdn_url + "\"\r\n"
+              "if not defined JX6_SERVER set \"JX6_SERVER=" + server_addr + "\"\r\n"
+              "set \"JX6_AUTO_DOWNLOAD=1\"\r\n"
+              "if not exist \"%DATA_DIR%\" mkdir \"%DATA_DIR%\"\r\n"
+              "set \"NEED_SYNC=0\"\r\n"
+              "if not exist \"%DATA_DIR%\\package.ini\" set \"NEED_SYNC=1\"\r\n"
+              "if not exist \"%DATA_DIR%\\data\" set \"NEED_SYNC=1\"\r\n"
+              "if exist \"%DATA_DIR%\\*.part\" set \"NEED_SYNC=1\"\r\n"
+              "if exist \"%DATA_DIR%\\data\\*.part\" set \"NEED_SYNC=1\"\r\n"
+              "if \"%NEED_SYNC%\"==\"1\" (\r\n"
+              "    echo ================================================================\r\n"
+              "    echo   JX6 Client - First-Time Asset Download\r\n"
+              "    echo   Target : %DATA_DIR%\r\n"
+              "    echo   Source : %JX6_ASSET_CDN_URL%\r\n"
+              "    echo ================================================================\r\n"
+              "    echo.\r\n"
+              "    \"%~dp0jx_asset_sync.exe\" --client-dir \"%DATA_DIR%\" --cdn-url \"%JX6_ASSET_CDN_URL%\"\r\n"
+              "    if errorlevel 1 (\r\n"
+              "        echo.\r\n"
+              "        echo Download failed or interrupted. Run Play_JX6.bat again to resume.\r\n"
+              "        pause\r\n"
+              "        exit /b 1\r\n"
+              "    )\r\n"
+              ")\r\n"
+              "start \"\" \"%~dp0jx-client-app.exe\" --client-dir \"%DATA_DIR%\" --sync-dir \"%~dp0sync\" --server \"%JX6_SERVER%\"\r\n"
+          )
+          out_path.write_bytes(bat.encode("ascii"))
+          PY
+
+          cat > stage/JX6-Rust-Client-win64/RUN_CLIENT.txt <<EOF
+          JX6 Native Rust Thin Client (Windows x64)
+
+          Quick Start:
+            Double-click Play_JX6.bat
+            (First run automatically downloads missing client data/*.pak from ${ASSET_CDN_URL} into .\Client\)
+
+          Manual CLI:
+            .\jx-client-app.exe --client-dir .\Client --sync-dir .\sync --server ${DEFAULT_SERVER}
+
+          Verify/resume assets manually:
+            .\jx_asset_sync.exe --client-dir .\Client --cdn-url ${ASSET_CDN_URL}
+          EOF
+
+          (cd stage && zip -rq ../out/JX6-Rust-Client-win64.zip JX6-Rust-Client-win64)
+          ls -lh out/JX6-Rust-Client-win64.zip
+
+      - name: Upload Rust Windows x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jx6-rust-client-win64
+          path: out/JX6-Rust-Client-win64.zip
+          retention-days: 1
+
+  # ── 4. Windows x64 C++ Client (Release & optional Debug, parallel) ─────────
+  build-x64-win64:
+    if: ${{ contains(format(',{0},', inputs.TARGETS), ',x64-win64-release,') || contains(format(',{0},', inputs.TARGETS), ',x64-win64-debug,') }}
+    name: Build Windows x64 C++ Client (client-port)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Mask private source inputs
+        shell: bash
+        env:
+          REQUEST_SOURCE_REPO: ${{ inputs.SOURCE_REPO }}
+        run: echo "::add-mask::${REQUEST_SOURCE_REPO}"
+
+      - name: Checkout private source (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.SOURCE_REPO }}
+          ref: ${{ inputs.BRANCH }}
+          token: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            client-port
+            sync
+
+      - name: Verify checked-out revision
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.SOURCE_SHA }}
+        run: |
+          set -euo pipefail
+          [[ "$(git -C source rev-parse HEAD)" == "${EXPECTED_SOURCE_SHA}" ]] || exit 1
+
+      - name: Build Windows x64 C++ thin overlays via Dockerfile.win64
+        shell: bash
+        env:
+          TARGETS: ${{ inputs.TARGETS }}
+          INCLUDE_SYNC: ${{ inputs.INCLUDE_SYNC_OVERLAY }}
+          DEFAULT_SERVER: ${{ inputs.DEFAULT_SERVER_ADDR }}
+          ASSET_CDN_URL: ${{ inputs.ASSET_CDN_URL }}
+        run: |
+          set -euo pipefail
+          export DOCKER_BUILDKIT=1
+          mkdir -p out stage
+
+          stage_x64_overlay() {
+            local build_type="$1"
+            local folder_name="$2"
+            local zip_name="$3"
+            local img="jx6-x64-${build_type,,}"
+            local cname="extract-${build_type,,}-${RANDOM}"
+
+            docker build --platform=linux/amd64 \
+              -f source/client-port/docker/Dockerfile.win64 \
+              --build-arg "BUILD_TYPE=${build_type}" \
+              --target artifacts \
+              -t "${img}" source
+
+            mkdir -p "stage/${folder_name}" "stage/raw-${build_type,,}"
+            docker create --name "${cname}" "${img}" >/dev/null
+            docker cp "${cname}:/out/." "stage/raw-${build_type,,}/"
+            docker rm -f "${cname}" >/dev/null
+
+            cp "stage/raw-${build_type,,}"/*.exe "stage/raw-${build_type,,}"/*.dll "stage/${folder_name}/"
+
+            if [[ "${INCLUDE_SYNC}" == "true" && -d source/sync ]]; then
+              python3 - source/sync "stage/${folder_name}" <<'PY'
+          import shutil, sys
+          from pathlib import Path
+          src_root, dst_root = Path(sys.argv[1]), Path(sys.argv[2])
+          for p in src_root.rglob("*"):
+              if p.is_file() and p.relative_to(src_root).as_posix().casefold() != "readme.md":
+                  rel = p.relative_to(src_root)
+                  (dst_root / rel).parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(p, dst_root / rel)
+          PY
+            fi
+
+            python3 - "stage/${folder_name}" <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "source/client-port")
+          from stage_release import stage_release_assets
+          stage_release_assets([Path(sys.argv[1])])
+          PY
+
+            # Ensure thin x64 package has settings/serverlist.ini (TCVN3 legacy bytes)
+            # pointing at DEFAULT_SERVER host so first-run works without a pre-existing Client/.
+            if [[ ! -f "stage/${folder_name}/settings/serverlist.ini" ]]; then
+              python3 - "stage/${folder_name}/settings/serverlist.ini" "${DEFAULT_SERVER}" <<'PY'
+          import sys
+          from pathlib import Path
+
+          out_path = Path(sys.argv[1])
+          raw_server = sys.argv[2].strip()
+          host = raw_server.split(":", 1)[0] if ":" in raw_server else raw_server
+          host_bytes = host.encode("ascii")
+          content = (
+              b"[List]\r\n"
+              b"RegionCount=2\r\n"
+              b"Region_0=M\xb8y ch\xf1 \xae\xb7 v\xb5o\r\n"
+              b"Region_1=V\xe2 L\xa9m Truy\xd2n K\xfa\r\n"
+              b"\r\n"
+              b"[Region_0]\r\n"
+              b"Count=1\r\n"
+              b"0_Title=NewServer\r\n"
+              b"0_Address=" + host_bytes + b"\r\n"
+              b"\r\n"
+              b"[Region_1]\r\n"
+              b"Count=1\r\n"
+              b"0_Title=IP\r\n"
+              b"0_Address=" + host_bytes + b"\r\n"
+          )
+          out_path.parent.mkdir(parents=True, exist_ok=True)
+          out_path.write_bytes(content)
+          PY
+            fi
+
+            cat > "stage/${folder_name}/README_THIN_CLIENT.txt" <<EOF
+          JX6 Windows x64 Thin Client (${build_type})
+
+          Quick Start:
+            1. Extract this folder anywhere on your PC (e.g. C:\JX6Client\).
+            2. Run jx6_updater.exe (recommended) or Game.exe.
+               Missing client data (config.ini, package.ini, data\*.pak) will
+               automatically download once from ${ASSET_CDN_URL} with resume support,
+               then Game.exe starts automatically.
+          EOF
+
+            (cd stage && zip -rq "../out/${zip_name}" "${folder_name}")
+          }
+
+          if [[ ",${TARGETS}," == *",x64-win64-release,"* ]]; then
+            stage_x64_overlay Release patch_new_client JX6-x64-Client-win64.zip
+          fi
+          if [[ ",${TARGETS}," == *",x64-win64-debug,"* ]]; then
+            stage_x64_overlay Debug patch_debug_client JX6-x64-Client-win64-debug.zip
+          fi
+          ls -lh out/
+
+      - name: Upload Windows x64 C++ artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: jx6-x64-client-win64
+          path: out/*.zip
+          retention-days: 1
+
+  # ── 5. Native Rust Linux x64 client (optional, parallel on ubuntu-24.04) ───
+  build-linux64-rust:
+    if: ${{ contains(format(',{0},', inputs.TARGETS), ',rust-linux64,') }}
+    name: Build Rust Linux x64 Client
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - name: Mask private source inputs
+        shell: bash
+        env:
+          REQUEST_SOURCE_REPO: ${{ inputs.SOURCE_REPO }}
+        run: echo "::add-mask::${REQUEST_SOURCE_REPO}"
+
+      - name: Checkout private source (sparse)
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.SOURCE_REPO }}
+          ref: ${{ inputs.BRANCH }}
+          token: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          path: source
+          fetch-depth: 1
+          persist-credentials: false
+          sparse-checkout: |
+            rust-client
+            auto64
+            sync
+
+      - name: Verify checked-out revision
+        shell: bash
+        env:
+          EXPECTED_SOURCE_SHA: ${{ inputs.SOURCE_SHA }}
+        run: |
+          set -euo pipefail
+          [[ "$(git -C source rev-parse HEAD)" == "${EXPECTED_SOURCE_SHA}" ]] || exit 1
+
+      - name: Setup Rust 1.100.0
+        uses: dtolnay/rust-toolchain@1.100.0
+
+      - name: Cache Cargo artifacts (linux64)
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: source/rust-client
+          key: jx6-rust-linux64
+
+      - name: Build & package JX6-Rust-Client-linux64.tar.gz
+        shell: bash
+        env:
+          INCLUDE_SYNC: ${{ inputs.INCLUDE_SYNC_OVERLAY }}
+          DEFAULT_SERVER: ${{ inputs.DEFAULT_SERVER_ADDR }}
+          ASSET_CDN_URL: ${{ inputs.ASSET_CDN_URL }}
+        run: |
+          set -euo pipefail
+          cargo build --manifest-path source/rust-client/Cargo.toml --release --locked \
+            -p jx-client-app --bin jx-client-app \
+            -p jx-pak-assets --bin jx_asset_sync
+
+          mkdir -p stage/JX6-Rust-Client-linux64 out
+          cp source/rust-client/target/release/jx-client-app stage/JX6-Rust-Client-linux64/
+          cp source/rust-client/target/release/jx_asset_sync stage/JX6-Rust-Client-linux64/
+          strip --strip-unneeded \
+            stage/JX6-Rust-Client-linux64/jx-client-app \
+            stage/JX6-Rust-Client-linux64/jx_asset_sync
+          chmod 0755 stage/JX6-Rust-Client-linux64/jx-client-app stage/JX6-Rust-Client-linux64/jx_asset_sync
+
+          if [[ "${INCLUDE_SYNC}" == "true" && -d source/sync ]]; then
+            python3 - source/sync stage/JX6-Rust-Client-linux64/sync <<'PY'
+          import shutil, sys
+          from pathlib import Path
+          src_root, dst_root = Path(sys.argv[1]), Path(sys.argv[2])
+          for p in src_root.rglob("*"):
+              if p.is_file() and p.relative_to(src_root).as_posix().casefold() != "readme.md":
+                  rel = p.relative_to(src_root)
+                  (dst_root / rel).parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copy2(p, dst_root / rel)
+          PY
+          fi
+
+          cat > stage/JX6-Rust-Client-linux64/RUN_CLIENT.txt <<EOF
+          JX6 Native Rust Thin Client (Linux x64)
+
+          Run (missing data/*.pak files auto-download from ${ASSET_CDN_URL}):
+            ./jx-client-app --client-dir ./Client --sync-dir ./sync --server ${DEFAULT_SERVER}
+          EOF
+
+          tar -C stage -czf out/JX6-Rust-Client-linux64.tar.gz JX6-Rust-Client-linux64
+          ls -lh out/JX6-Rust-Client-linux64.tar.gz
+
+      - name: Upload Rust Linux x64 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jx6-rust-client-linux64
+          path: out/JX6-Rust-Client-linux64.tar.gz
+          retention-days: 1
