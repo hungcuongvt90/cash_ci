@@ -1,0 +1,192 @@
+name: Appium CI
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: appium-ci-port
+  cancel-in-progress: false
+
+jobs:
+  source:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      commit: ${{ steps.resolve.outputs.commit }}
+    steps:
+      - name: Resolve the private port branch once
+        id: resolve
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+        run: |
+          set -euo pipefail
+          commit=$(gh api repos/hungcuongvt90/appium-ai/commits/port --jq .sha)
+          [[ "$commit" =~ ^[0-9a-f]{40}$ ]]
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "Appium candidate `$commit`" >> "$GITHUB_STEP_SUMMARY"
+
+  upstream:
+    needs: source
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { suite: uiautomator2, platform: darwin, os: macos-latest }
+          - { suite: xcuitest, platform: darwin, os: macos-latest }
+          - { suite: appium, platform: darwin, os: macos-latest }
+          - { suite: base-driver-11, platform: darwin, os: macos-latest }
+          - { suite: base-driver-10, platform: darwin, os: macos-latest }
+          - { suite: iphone-control, platform: darwin, os: macos-latest }
+          - { suite: iphone-control, platform: linux, os: ubuntu-24.04-arm }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 75
+    env:
+      SUITE: ${{ matrix.suite }}
+      JOB: ${{ matrix.suite }}-${{ matrix.platform }}
+      REVISION: ${{ needs.source.outputs.commit }}
+    steps:
+      - &checkout
+        uses: actions/checkout@v6
+        with:
+          repository: hungcuongvt90/appium-ai
+          ref: ${{ needs.source.outputs.commit }}
+          token: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          persist-credentials: false
+      - &node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '26.13.1'
+      - run: npm install --global npm@11.20.0 --ignore-scripts --no-audit --no-fund
+      - if: matrix.suite == 'iphone-control'
+        run: rustup toolchain install 1.99.1 --profile minimal --no-self-update
+      - if: matrix.platform == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y fish zsh ffmpeg
+      - if: matrix.platform == 'darwin' && (matrix.suite == 'iphone-control' || matrix.suite == 'xcuitest')
+        run: |
+          brew install ffmpeg-full
+          echo "$(brew --prefix ffmpeg-full)/bin" >> "$GITHUB_PATH"
+      - name: Run the pinned upstream suite
+        run: |
+          umask 0022
+          node test/rewrite/upstream/run.mjs "$SUITE" "$RUNNER_TEMP/job" >"$RUNNER_TEMP/suite.log" 2>&1
+      - name: Recheck raw evidence and retain only case IDs and outcomes
+        if: always()
+        run: |
+          node test/rewrite/upstream/ci.mjs collect "$JOB" "$RUNNER_TEMP/job/evidence" "$RUNNER_TEMP/$JOB.json" "$REVISION"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cases-${{ env.JOB }}
+          path: ${{ runner.temp }}/${{ env.JOB }}.json
+          if-no-files-found: error
+          retention-days: 3
+
+  rust:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+      REVISION: ${{ needs.source.outputs.commit }}
+    steps:
+      - *checkout
+      - *node
+      - name: Test the reporter and negative controls
+        run: node --test test/rewrite/upstream/*.test.mjs >"$RUNNER_TEMP/harness.log" 2>&1
+      - name: Run Rust comparisons, change expectations and verify restoration
+        if: always()
+        run: node test/rewrite/upstream/rust-check.mjs "$RUNNER_TEMP/rust" >"$RUNNER_TEMP/rust.log" 2>&1
+      - name: Verify logs and retain only case IDs and outcomes
+        if: always()
+        run: node test/rewrite/upstream/ci.mjs collect rust "$RUNNER_TEMP/rust" "$RUNNER_TEMP/rust.json" "$REVISION"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cases-rust
+          path: ${{ runner.temp }}/rust.json
+          if-no-files-found: error
+          retention-days: 3
+
+  package:
+    needs: source
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      commit: ${{ steps.verify.outputs.commit }}
+      sha256: ${{ steps.verify.outputs.sha256 }}
+    steps:
+      - *checkout
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '22'
+      - name: Prepare Android build dependencies
+        run: |
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" 'platforms;android-34' 'build-tools;36.0.0'
+          npm ci --ignore-scripts --no-fund --no-audit >"$RUNNER_TEMP/npm.log" 2>&1
+      - name: Build the single executable in runner-local storage
+        run: |
+          export ANDROID_USER_HOME="$(mktemp -d)"
+          bash scripts/package-release.sh --target linux-amd64 --output "$RUNNER_TEMP/package" >"$RUNNER_TEMP/package.log" 2>&1
+      - name: Check embedded assets, migrations and revision before recording the digest
+        id: verify
+        env:
+          REVISION: ${{ needs.source.outputs.commit }}
+        run: |
+          set -euo pipefail
+          binary="$RUNNER_TEMP/package/appium-device-farm"
+          "$binary" asset-manifest >"$RUNNER_TEMP/manifest.json" 2>"$RUNNER_TEMP/manifest.log"
+          python3 -B - "$RUNNER_TEMP/manifest.json" 2>>"$RUNNER_TEMP/manifest.log" <<'PY'
+          import json, sys
+          sys.path.insert(0, 'test/rewrite/qualification')
+          from package import check_manifest
+          with open(sys.argv[1]) as stream:
+              report = check_manifest(json.load(stream))
+          if report['target'] != 'x86_64-unknown-linux-gnu' or report['errors']:
+              sys.exit(1)
+          PY
+          test "$(git rev-parse HEAD)" = "$REVISION"
+          test -z "$(git status --porcelain)"
+          echo "sha256=$(sha256sum "$binary" | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
+          echo "commit=$REVISION" >> "$GITHUB_OUTPUT"
+
+  report:
+    if: always() && needs.source.result == 'success'
+    needs: [source, upstream, rust, package]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - *checkout
+      - *node
+      - name: Download case results from this run only
+        id: download
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cases-*
+          path: ${{ runner.temp }}/cases
+          merge-multiple: true
+      - name: Publish every suite and failing ID even when qualification fails
+        if: always()
+        env:
+          REVISION: ${{ needs.source.outputs.commit }}
+          UPSTREAM_JOB_STATUS: ${{ needs.upstream.result }}
+          RUST_JOB_STATUS: ${{ needs.rust.result }}
+          PACKAGE_JOB_STATUS: ${{ needs.package.result }}
+          PACKAGE_COMMIT: ${{ needs.package.outputs.commit }}
+          PACKAGE_SHA256: ${{ needs.package.outputs.sha256 }}
+          EVIDENCE_DOWNLOAD_STATUS: ${{ steps.download.outcome }}
+        run: |
+          node test/rewrite/upstream/ci.mjs report "$RUNNER_TEMP/cases" "$RUNNER_TEMP/upstream-report.json" "$GITHUB_STEP_SUMMARY" "$REVISION"
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: upstream-report
+          path: ${{ runner.temp }}/upstream-report.json
+          if-no-files-found: error
+          retention-days: 7
