@@ -1,7 +1,7 @@
 name: proxy-gateway
 
 run-name: >-
-  proxy-gateway / ${{ inputs.RUNTIME }} / ${{ inputs.IMAGE_TAG }} / ${{ inputs.REQUEST_ID }}
+  proxy-gateway / ${{ inputs.RUNTIME }} / ${{ inputs.BRANCH }} / ${{ inputs.IMAGE_TAG }} / ${{ inputs.REQUEST_ID }}
 
 on:
   workflow_dispatch:
@@ -12,6 +12,11 @@ on:
         type: choice
         options: [rust, python]
         default: rust
+      BRANCH:
+        description: codex-gateway source branch to build
+        required: true
+        type: string
+        default: master
       IMAGE_OWNER:
         description: GHCR namespace
         required: true
@@ -44,6 +49,7 @@ jobs:
         shell: bash
         env:
           RUNTIME: ${{ inputs.RUNTIME }}
+          BRANCH: ${{ inputs.BRANCH }}
           IMAGE_OWNER: ${{ inputs.IMAGE_OWNER }}
           IMAGE_TAG: ${{ inputs.IMAGE_TAG }}
           REQUEST_ID: ${{ inputs.REQUEST_ID }}
@@ -51,6 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           [[ "${RUNTIME}" =~ ^(python|rust)$ ]]
+          [[ "${BRANCH}" =~ ^[A-Za-z0-9][A-Za-z0-9._/-]*$ ]]
           [[ "${IMAGE_OWNER}" =~ ^[A-Za-z0-9][A-Za-z0-9-]*$ ]]
           [[ "${IMAGE_TAG}" =~ ^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$ ]]
           [[ "${REQUEST_ID}" =~ ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$ ]]
@@ -63,7 +70,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: hungcuongvt90/codex-gateway
-          ref: master
+          ref: ${{ inputs.BRANCH }}
           token: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
           path: source
           fetch-depth: 1
