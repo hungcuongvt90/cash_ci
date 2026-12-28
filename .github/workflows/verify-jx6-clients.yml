@@ -70,6 +70,12 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Install Clang and libc++ for host tests
+        if: matrix.suite == 'cpp'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends clang libc++-dev libc++abi-dev ninja-build
+
       - name: Install the Rust worker JPEG runtime
         if: matrix.suite == 'rust'
         run: |
@@ -151,8 +157,46 @@ jobs:
           }
           case "$SUITE" in
             cpp)
+              # Match Windows filename lookup for includes and UI fixtures on Linux.
+              # Reject collisions and leave the checked-in files byte-identical.
+              run_check filenames python3 - "$RUNNER_TEMP/client-headers.json" <<'PY'
+          import json, pathlib, re, subprocess, sys
+          root = pathlib.Path.cwd()
+          names = subprocess.check_output(["git", "ls-files", "-z", "--", "client-port"]).split(b"\0")
+          headers = {}
+          assets = []
+          spellings = set()
+          for name in names:
+              if not name:
+                  continue
+              file = root / name.decode()
+              if not file.is_file() or file.is_symlink() or file.resolve() != file:
+                  raise ValueError("invalid build input")
+              ext = file.suffix.lower()
+              if ext in {".h", ".hh", ".hpp", ".inl"}:
+                  key = str(file).casefold()
+                  if key in headers:
+                      raise ValueError("ambiguous header")
+                  headers[key] = str(file)
+              if ext in {".cpp", ".h"}:
+                  spellings.update(re.findall(rb'"([A-Za-z0-9_.-]+\.[iI][nN][iI])"', file.read_bytes()))
+              if ext == ".ini" and file.is_relative_to(root / "client-port/assets"):
+                  assets.append(file)
+          if not headers or not assets:
+              raise ValueError("missing build inputs")
+          overlay = {"version": 0, "case-sensitive": False, "roots": [
+              {"type": "file", "name": path, "external-contents": path} for path in headers.values()
+          ]}
+          pathlib.Path(sys.argv[1]).write_text(json.dumps(overlay))
+          for asset in assets:
+              for spelling in sorted(spellings):
+                  exact = spelling.decode()
+                  if exact.lower() == asset.name.lower() and exact != asset.name:
+                      asset.with_name(exact).symlink_to(asset.name)
+          PY
               run_check configure cmake -S client-port/tests -B "$RUNNER_TEMP/host" -G Ninja \
-                -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Debug
+                -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Debug \
+                "-DCMAKE_CXX_FLAGS=-stdlib=libc++ -ivfsoverlay $RUNNER_TEMP/client-headers.json"
               run_check compile cmake --build "$RUNNER_TEMP/host" --parallel 3
               run_check tests ctest --test-dir "$RUNNER_TEMP/host" --no-tests=error
               ;;
