@@ -1,0 +1,138 @@
+name: JX6 client checks
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Expected full commit of the private x64 branch
+        required: true
+        type: string
+      suite:
+        description: Offline verification to run
+        type: choice
+        options: [all, cpp, rust, streaming, publisher]
+        default: all
+        required: true
+
+permissions: {}
+
+jobs:
+  verify:
+    if: >-
+      github.repository == 'hungcuongvt90/cash_ci' &&
+      github.ref == 'refs/heads/master' &&
+      github.actor == github.repository_owner &&
+      github.triggering_actor == github.repository_owner
+    name: Verify ${{ matrix.suite }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(inputs.suite == 'all' && '["cpp","rust","streaming","publisher"]' || format('["{0}"]', inputs.suite)) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '3'
+      RUSTUP_TOOLCHAIN: 1.100.0
+      RUSTDOCFLAGS: -D warnings
+      TZ: Asia/Ho_Chi_Minh
+    steps:
+      # Never accept a caller-controlled repository, checkout ref or command.
+      # Keep the read token out of the build environment and local git config.
+      - name: Verify private source revision
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          EXPECTED_SHA: ${{ inputs.source_sha }}
+          GIT_TERMINAL_PROMPT: '0'
+        run: |
+          set -euo pipefail
+          [[ -n "$GH_TOKEN" && "$EXPECTED_SHA" =~ ^[a-f0-9]{40}$ ]]
+          echo "::add-mask::$EXPECTED_SHA"
+          umask 077
+          [[ "$(gh api repos/hungcuongvt90/jx6_linux --jq .private)" == true ]]
+          {
+            git init --quiet source
+            git -C source -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+              fetch --quiet --no-tags --depth=1 https://github.com/hungcuongvt90/jx6_linux.git refs/heads/x64
+            [[ "$(git -C source rev-parse FETCH_HEAD)" == "$EXPECTED_SHA" ]]
+            git -C source checkout --quiet --detach "$EXPECTED_SHA"
+            [[ "$(git -C source rev-parse HEAD)" == "$EXPECTED_SHA" ]]
+          } > "$RUNNER_TEMP/checkout.log" 2>&1
+
+      - name: Set up Node for browser contracts
+        if: matrix.suite == 'streaming'
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5.0.0
+        with:
+          node-version: '24'
+
+      - name: Install pinned Rust toolchain
+        if: matrix.suite != 'cpp'
+        run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
+
+      # This repository is public. Only emit aggregate counts and gate names.
+      # The disposable worker keeps all raw output, code and binaries local.
+      - name: Run private offline tests
+        working-directory: source
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -euo pipefail
+          umask 077
+          ulimit -c 0
+          unset GITHUB_ENV GITHUB_OUTPUT GITHUB_STEP_SUMMARY GITHUB_PATH GITHUB_STATE
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/cargo-client-check"
+          run_check() {
+            local label="$1" log="$RUNNER_TEMP/$1.log" result=0
+            shift
+            "$@" > "$log" 2>&1 || result=$?
+            printf '%s exited with %d\n' "$label" "$result"
+            python3 - "$log" <<'PY'
+          import pathlib, re, sys
+          text = pathlib.Path(sys.argv[1]).read_text(errors="replace")
+          counts = re.findall(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored", text, re.M)
+          if counts:
+              passed, failed, ignored = map(sum, zip(*(map(int, row) for row in counts)))
+              print(f"{passed} passed, {failed} failed, {ignored} ignored")
+          for failed, total in re.findall(r"(\d+) tests failed out of (\d+)", text):
+              print(f"{int(total)-int(failed)} passed, {failed} failed")
+          for passed, failed in re.findall(r"pass (\d+)\n[^\n]*fail (\d+)\n", text):
+              print(f"{passed} passed, {failed} failed")
+          PY
+            return "$result"
+          }
+          case "$SUITE" in
+            cpp)
+              run_check configure cmake -S client-port/tests -B "$RUNNER_TEMP/host" -G Ninja \
+                -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_BUILD_TYPE=Debug
+              run_check compile cmake --build "$RUNNER_TEMP/host" --parallel 3
+              run_check tests ctest --test-dir "$RUNNER_TEMP/host" --no-tests=error
+              ;;
+            rust)
+              cd rust-client
+              run_check tests cargo test --locked --workspace --no-fail-fast
+              run_check clippy cargo clippy --locked --workspace --all-targets -- -D warnings
+              run_check rustdoc cargo doc --locked --workspace --no-deps
+              ;;
+            streaming)
+              run_check browser node --experimental-vm-modules --test web-port/cloud/tests/*.test.mjs
+              run_check preflight bash web-port/cloud/tests/test_wine_startup_preflight.sh
+              run_check scale bash web-port/cloud/tests/test_wine_hidpi_entrypoint.sh
+              cd web-port/cloud/wine-agent
+              run_check tests cargo test --locked
+              run_check clippy cargo clippy --locked --all-targets -- -D warnings
+              run_check rustdoc cargo doc --locked --no-deps
+              ;;
+            publisher)
+              cd rust-backend
+              packages=(-p jx6-client-core -p jx6-rules -p jx6-runtime-prep)
+              run_check tests cargo test --locked --no-fail-fast "${packages[@]}"
+              run_check clippy cargo clippy --locked --all-targets "${packages[@]}" -- -D warnings
+              run_check rustdoc cargo doc --locked --no-deps "${packages[@]}"
+              ;;
+            *) exit 2 ;;
+          esac
