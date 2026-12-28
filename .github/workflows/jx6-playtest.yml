@@ -1,0 +1,73 @@
+name: JX6 bot tests
+on:
+  push:
+    branches: [ci/datau-playtest-d41c60753c]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+      RUST_TEST_THREADS: "2"
+    steps:
+      - name: Fetch the pinned private test snapshot
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          EXPECTED: a56baa353dd427921ad3f888592f82a7d2917674
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          test "$GITHUB_REPOSITORY" = hungcuongvt90/cash_ci
+          git init -q source
+          cd source
+          gh auth setup-git --hostname github.com
+          git fetch -q --depth 1 https://github.com/hungcuongvt90/jx6_linux.git "$EXPECTED" >"$RUNNER_TEMP/fetch.log" 2>&1
+          test "$(git rev-parse FETCH_HEAD)" = "$EXPECTED"
+          git checkout --quiet --detach FETCH_HEAD >"$RUNNER_TEMP/checkout.log" 2>&1
+      - name: Install the test tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal
+          python3 -m venv "$RUNNER_TEMP/tests"
+          "$RUNNER_TEMP/tests/bin/python" -m pip install --quiet pytest pytest-asyncio pyyaml
+          echo "$RUNNER_TEMP/tests/bin" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target" >> "$GITHUB_ENV"
+      - name: Python objective and recovery checks
+        working-directory: source
+        run: |
+          python -m pytest -q bot_system/tests/test_datau*.py bot_system/tests/test_stall_stock.py bot_system/tests/test_tongkim_requests.py bot_system/tests/test_task_recovery.py bot_system/tests/test_world_activity_evidence.py >"$RUNNER_TEMP/python.log" 2>&1
+          grep -Eo '[0-9]+ passed' "$RUNNER_TEMP/python.log" | tail -1
+      - name: Rust bot tests
+        if: ${{ !cancelled() }}
+        working-directory: source
+        run: |
+          set -euo pipefail
+          cargo fetch --locked --manifest-path rust-backend/Cargo.toml >"$RUNNER_TEMP/fetch-rust.log" 2>&1
+          JX6_TEST_PYTHON=$(command -v python) cargo test --offline --locked --manifest-path rust-backend/Cargo.toml -p jx6-bot-control --lib -- datau stall_stock quest_market tongkim_requests >"$RUNNER_TEMP/rust.log" 2>&1
+          grep -Eo '[1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/rust.log"
+      - name: Compare both WORLD workers
+        if: ${{ !cancelled() }}
+        working-directory: source
+        run: |
+          set -euo pipefail
+          JX6_TEST_PYTHON=$(command -v python) ./scripts/verify_bot_autonomy.sh --stack both --scenarios world_activity --evidence-dir "$RUNNER_TEMP/evidence" >"$RUNNER_TEMP/replay.log" 2>&1
+          grep -Eo '[1-9][0-9]* WORLD cases with all three comparisons' "$RUNNER_TEMP/replay.log"
+      - name: Report only counts and diagnostic codes
+        if: always()
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          for file in python.log rust.log fetch-rust.log replay.log; do
+            if [[ -f $file ]]; then
+              echo "$file"
+              grep -Eo 'error\[E[0-9]+\]|[0-9]+ (failed|passed|errors?|skipped)|ModuleNotFoundError|ImportError|FileNotFoundError|AssertionError|TimeoutError|PermissionError|SyntaxError|ValueError|KeyError|RuntimeError|BLOCKED' "$file" | sort | uniq -c || true
+            fi
+          done
+          rm -rf -- "$RUNNER_TEMP/target" "$RUNNER_TEMP/tests" "$RUNNER_TEMP/evidence"
