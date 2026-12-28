@@ -74,7 +74,7 @@ jobs:
         if: matrix.suite == 'rust'
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends libturbojpeg0
+          sudo apt-get install -y --no-install-recommends libturbojpeg
           python3 -c 'import ctypes; ctypes.CDLL("libturbojpeg.so.0").tjCompress2'
 
       - name: Install pinned Rust toolchain
