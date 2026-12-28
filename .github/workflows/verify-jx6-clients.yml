@@ -70,6 +70,13 @@ jobs:
         with:
           node-version: '24'
 
+      - name: Install the Rust worker JPEG runtime
+        if: matrix.suite == 'rust'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends libturbojpeg0
+          python3 -c 'import ctypes; ctypes.CDLL("libturbojpeg.so.0").tjCompress2'
+
       - name: Install pinned Rust toolchain
         if: matrix.suite != 'cpp'
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
