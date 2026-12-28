@@ -10,7 +10,7 @@ on:
       suite:
         description: Offline verification to run
         type: choice
-        options: [all, cpp, rust, streaming, publisher]
+        options: [all, clients, cpp, rust, streaming, publisher]
         default: all
         required: true
 
@@ -27,7 +27,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: ${{ fromJSON(inputs.suite == 'all' && '["cpp","rust","streaming","publisher"]' || format('["{0}"]', inputs.suite)) }}
+        suite: ${{ fromJSON(inputs.suite == 'all' && '["cpp","rust","streaming","publisher"]' || inputs.suite == 'clients' && '["cpp","rust"]' || format('["{0}"]', inputs.suite)) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     defaults:
@@ -74,7 +74,7 @@ jobs:
         if: matrix.suite != 'cpp'
         run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy
 
-      # This repository is public. Only emit aggregate counts and gate names.
+      # This repository is public. Only emit counts, fixed labels and numeric locations.
       # The disposable worker keeps all raw output, code and binaries local.
       - name: Run private offline tests
         working-directory: source
@@ -91,7 +91,7 @@ jobs:
             shift
             "$@" > "$log" 2>&1 || result=$?
             printf '%s exited with %d\n' "$label" "$result"
-            python3 - "$log" <<'PY'
+            python3 - "$log" "$result" 2>"$log.report" <<'PY'
           import pathlib, re, sys
           text = pathlib.Path(sys.argv[1]).read_text(errors="replace")
           counts = re.findall(r"^test result: (?:ok|FAILED)\. (\d+) passed; (\d+) failed; (\d+) ignored", text, re.M)
@@ -102,6 +102,43 @@ jobs:
               print(f"{int(total)-int(failed)} passed, {failed} failed")
           for passed, failed in re.findall(r"pass (\d+)\n[^\n]*fail (\d+)\n", text):
               print(f"{passed} passed, {failed} failed")
+          if int(sys.argv[2]):
+              # Resolve these ordinals locally using the same private checkout.
+              # No test names, source paths, snippets or arbitrary log text.
+              import subprocess
+              root = pathlib.Path.cwd()
+              tracked = subprocess.check_output(["git", "ls-files", "-z", "--", "."], cwd=root)
+              ranks = {path: rank for rank, path in enumerate(tracked.split(b"\0")[:-1], 1)}
+              locations = set()
+              errors = re.compile(
+                  r"^(?:.*?panicked at | *--> )?([^\n:]+?):([0-9]{1,7}):[0-9]+:"
+                  r"(?: (?:fatal )?error: .+|\s*)$", re.M)
+              for match in errors.finditer(text):
+                  candidate = (root / match[1]).resolve()
+                  if not candidate.is_relative_to(root):
+                      continue
+                  suffix = bytes(candidate.relative_to(root))
+                  rank = ranks.get(suffix)
+                  if rank is None and suffix.endswith(b".rs"):
+                      hits = [n for name, n in ranks.items() if name.endswith(b"/" + suffix)]
+                      if len(hits) == 1:
+                          rank = hits[0]
+                  if rank:
+                      locations.add((rank, int(match[2])))
+              for rank, line in sorted(locations)[:4]:
+                  print(f"source ordinal {rank} line {line}")
+              for label, pattern in (
+                  ("missing dependency", r"file not found|No such file or directory|NotFound"),
+                  ("link failure", r"undefined reference|linker command failed"),
+                  ("invalid encoding", r"invalid UTF-8|invalid source encoding"),
+                  ("invalid declaration", r"undeclared identifier|unknown type name|no member named"),
+                  ("assertion failure", r"assertion .*failed"),
+                  ("timeout", r"timed out|TimedOut"),
+                  ("permission denied", r"Permission denied|PermissionDenied"),
+                  ("resource exhausted", r"out of memory|No space left|Killed"),
+              ):
+                  if re.search(pattern, text):
+                      print(label)
           PY
             return "$result"
           }
