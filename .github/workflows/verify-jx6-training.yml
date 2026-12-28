@@ -8,6 +8,10 @@ on:
         description: Exact private source commit (40 lowercase hex characters)
         type: string
         required: true
+      legacy_sha:
+        description: Exact private comparison revision for the full legacy byte checks
+        type: string
+        required: false
       source:
         description: Verify x64 or the matching ci/training-<short SHA> branch
         type: choice
@@ -99,6 +103,7 @@ jobs:
         env:
           READ_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
           BRANCH: ${{ steps.pin.outputs.source_branch }}
+          LEGACY: ${{ inputs.legacy_sha }}
           PIN: ${{ inputs.source_sha }}
         run: |
           exec >/dev/null 2>&1
@@ -108,11 +113,19 @@ jobs:
           [[ -n "$READ_TOKEN" && "$(GH_TOKEN="$READ_TOKEN" gh api "repos/$repo" --jq .private)" == true ]]
           git init --quiet source
           cd source
-          GIT_TERMINAL_PROMPT=0 git -c credential.helper= \
-            -c 'credential.helper=!provide_token() { if test "$1" = get; then printf "username=x-access-token\npassword=%s\n" "$READ_TOKEN"; fi; }; provide_token' \
-            fetch --quiet --depth=2 --no-tags "https://github.com/$repo.git" "refs/heads/$BRANCH"
+          fetch_revision() {
+            GIT_TERMINAL_PROMPT=0 git -c credential.helper= \
+              -c 'credential.helper=!provide_token() { if test "$1" = get; then printf "username=x-access-token\npassword=%s\n" "$READ_TOKEN"; fi; }; provide_token' \
+              fetch --quiet --depth="$1" --no-tags "https://github.com/$repo.git" "$2"
+            test "$(git rev-parse FETCH_HEAD)" = "$3"
+          }
+          fetch_revision 2 "refs/heads/$BRANCH" "$PIN"
+          if [[ "$SUITE" == full ]]; then
+            [[ "$LEGACY" =~ ^[0-9a-f]{40}$ ]]
+            fetch_revision 1 "$LEGACY" "$LEGACY"
+            git cat-file -e "$LEGACY^{commit}"
+          fi
           unset READ_TOKEN
-          test "$(git rev-parse FETCH_HEAD)" = "$PIN"
           git checkout --quiet --detach "$PIN"
 
       - name: Verify the pinned tree without streaming private output
