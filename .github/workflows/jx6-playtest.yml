@@ -56,7 +56,7 @@ jobs:
           lua = CudaFreeLua4Oracle()
           try:
               os.environ['JX6_LUA4'] = str(lua.bin_path)
-              raise SystemExit(pytest.main(['-q',
+              raise SystemExit(pytest.main(['-q', '--tb=short',
                   'tests/test_datau_character.py', 'tests/test_sect_training_manifests.py',
                   'tests/test_bot_autonomy_catalog.py', 'tests/test_bot_autonomy_integration.py',
                   'tests/test_bot_autonomy_directives.py', 'tests/test_bot_autonomy_publication_order.py',
@@ -90,6 +90,12 @@ jobs:
           if [[ -d evidence ]]; then
             find evidence -name '*.log' -exec cat {} + > combined.log
             grep -Eo 'error\[E[0-9]+\]|(rs|py):[0-9]+(:[0-9]+)?|[a-zA-Z]+Error|No such file|failed to (compile|read|run)|[a-z ]+ timed out|permission denied|[0-9]+ failed|[0-9]+ passed' combined.log | sort | uniq -c | tail -30 || true
+          fi
+          if [[ -f native.log ]]; then
+            grep -Eo '[.]py:[0-9]+(:[0-9]+)?|[.][ch](pp)?:[0-9]+(:[0-9]+)?' native.log | sort | uniq -c | head -25 || true
+          fi
+          if [[ -f combined.log ]]; then
+            grep -Eo 'stale_owner|wrong_shop|await_mana_receipt|stale_snapshot|invalid_trip|invalid_bag|missing_scroll_evidence|missing_grant|missing_request|missing_world_input|invalid_roster|invalid_round|stale_permit|sender_unverified|blocked_world_storage|invalid_fleet|missing_command|stale_admission|stale_prompt|stale_target' combined.log | sort | uniq -c || true
           fi
           if [[ -f replay.log ]]; then
             grep -Eo '(x64|rust) world_activity (FAIL|PASS|BLOCKED)|[0-9]+ WORLD cases|[0-9]+ Python replay cases|pytest exited [0-9]+|cargo build|panicked|timed out|failed to compile|invalid input' replay.log || true
