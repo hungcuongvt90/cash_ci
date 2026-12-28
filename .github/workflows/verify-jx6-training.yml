@@ -1,0 +1,164 @@
+name: JX6 training verification
+run-name: Training verification / ${{ inputs.suite }} / ${{ inputs.request_id }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_sha:
+        description: Exact private source commit (40 lowercase hex characters)
+        type: string
+        required: true
+      source:
+        description: Verify x64 or the matching ci/training-<short SHA> branch
+        type: choice
+        options: [candidate, x64]
+        required: true
+      suite:
+        description: Select a Linux verification suite
+        type: choice
+        options: [all, training, paired, full, workspace, quality]
+        required: true
+      recipient:
+        description: Public age recipient for the encrypted report (age1...)
+        type: string
+        required: true
+      request_id:
+        description: Non-sensitive dispatch identifier
+        type: string
+        required: true
+
+permissions: {}
+
+concurrency:
+  group: training-${{ inputs.source_sha }}-${{ inputs.suite }}
+  cancel-in-progress: false
+
+jobs:
+  verify:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner && github.ref == 'refs/heads/master'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        suite: ${{ fromJSON(inputs.suite == 'all' && '["training","paired","full","workspace","quality"]' || format('["{0}"]', inputs.suite)) }}
+    name: Linux / ${{ matrix.suite }}
+    env:
+      SUITE: ${{ matrix.suite }}
+      CARGO_BUILD_JOBS: '2'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      RUST_TEST_THREADS: '1'
+      JX6_BUILD_JOBS: '2'
+      PYTHONDONTWRITEBYTECODE: '1'
+      CARGO_TERM_COLOR: never
+    steps:
+      - name: Validate private source and report destination
+        id: pin
+        shell: bash
+        env:
+          PIN: ${{ inputs.source_sha }}
+          SOURCE: ${{ inputs.source }}
+          RECIPIENT: ${{ inputs.recipient }}
+          REQUEST_ID: ${{ inputs.request_id }}
+        run: |
+          set -euo pipefail
+          [[ "$PIN" =~ ^[0-9a-f]{40}$ && "$REQUEST_ID" =~ ^[A-Za-z0-9._-]{1,64}$ ]]
+          [[ "$RECIPIENT" =~ ^age1[0-9a-z]{58}$ ]]
+          case "$SOURCE" in
+            candidate) branch="ci/training-${PIN:0:12}" ;;
+            x64) branch=x64 ;;
+            *) exit 2 ;;
+          esac
+          echo "::add-mask::$PIN"
+          echo "::add-mask::$branch"
+          echo "::add-mask::hungcuongvt90/jx6_linux"
+          echo "source_branch=$branch" >> "$GITHUB_OUTPUT"
+          mkdir -m 700 "$RUNNER_TEMP/reports"
+          printf '%s\n' "$PIN" > "$RUNNER_TEMP/reports/revision"
+
+      - name: Install isolated toolchain
+        shell: bash
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq age uuid-dev libmariadb-dev libssl-dev pkg-config
+          printf test | age -r "$RECIPIENT" > /dev/null
+          python3 -m venv "$RUNNER_TEMP/env"
+          "$RUNNER_TEMP/env/bin/python" -m pip install -q pytest pytest-asyncio PyYAML requests Pillow PyMySQL==1.1.1 fastapi==0.115.6 uvicorn==0.34.0 cryptography==44.0.0 httpx
+          echo "$RUNNER_TEMP/env/bin" >> "$GITHUB_PATH"
+          rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+          echo "RUSTUP_TOOLCHAIN=1.100.0" >> "$GITHUB_ENV"
+
+      - name: Checkout source without persisting credentials
+        shell: bash
+        env:
+          READ_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          BRANCH: ${{ steps.pin.outputs.source_branch }}
+          PIN: ${{ inputs.source_sha }}
+        run: |
+          exec >/dev/null 2>&1
+          set -euo pipefail
+          umask 077
+          repo=hungcuongvt90/jx6_linux
+          [[ -n "$READ_TOKEN" && "$(GH_TOKEN="$READ_TOKEN" gh api "repos/$repo" --jq .private)" == true ]]
+          git init --quiet source
+          cd source
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper= \
+            -c 'credential.helper=!provide_token() { if test "$1" = get; then printf "username=x-access-token\npassword=%s\n" "$READ_TOKEN"; fi; }; provide_token' \
+            fetch --quiet --depth=2 --no-tags "https://github.com/$repo.git" "refs/heads/$BRANCH"
+          unset READ_TOKEN
+          test "$(git rev-parse FETCH_HEAD)" = "$PIN"
+          git checkout --quiet --detach "$PIN"
+
+      - name: Verify the pinned tree without streaming private output
+        id: tests
+        shell: bash
+        working-directory: source
+        env:
+          PIN: ${{ inputs.source_sha }}
+        run: |
+          set -euo pipefail
+          umask 077
+          reports="$RUNNER_TEMP/reports"
+          exec > "$reports/verify.log" 2>&1
+          trap 'result=$?; date -u > "$reports/end"; echo "$result" > "$reports/exit-code"' EXIT
+          test "$(git rev-parse HEAD)" = "$PIN"
+          date -u > "$reports/start"
+          git rev-parse 'HEAD^{tree}' > "$reports/tree"
+          export JX6_TEST_PYTHON="$RUNNER_TEMP/env/bin/python"
+          export CARGO_TARGET_DIR="$RUNNER_TEMP/target"
+          export RUSTDOCFLAGS="-D warnings"
+          ulimit -c 0
+          unset GITHUB_ENV GITHUB_OUTPUT GITHUB_STEP_SUMMARY GITHUB_PATH GITHUB_STATE
+          export TZ=Asia/Ho_Chi_Minh
+          bash scripts/verify_training_linux.sh "$SUITE" "$reports"
+
+      - name: Encrypt reports before upload
+        id: seal
+        if: always() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure')
+        shell: bash
+        env:
+          RECIPIENT: ${{ inputs.recipient }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/reports"
+          test -s exit-code
+          test -s revision
+          exec 2>/dev/null
+          find . -type f ! -path ./SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+          tar -czf - . | age -r "$RECIPIENT" -o "$RUNNER_TEMP/report.tar.gz.age"
+
+      - name: Preserve only encrypted evidence
+        if: always() && steps.seal.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: linux-${{ matrix.suite }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/report.tar.gz.age
+          retention-days: 2
+          compression-level: 0
+          if-no-files-found: error
