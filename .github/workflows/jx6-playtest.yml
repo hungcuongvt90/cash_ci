@@ -20,7 +20,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: 6f4e7cce4bd18a79085ff355face381b9b04bb08
+          EXPECTED: 86e153d99411f9e2b8f2884617a0cbe19a78b223
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
@@ -50,18 +50,19 @@ jobs:
         run: |
           set -euo pipefail
           python - >"$RUNNER_TEMP/native.log" 2>&1 <<'PY'
-          import os, sys, pytest
+          import os, sys, pytest, subprocess
           sys.path.insert(0, 'tests')
           from test_section7_lua4_oracle_parity import CudaFreeLua4Oracle
           lua = CudaFreeLua4Oracle()
           try:
               os.environ['JX6_LUA4'] = str(lua.bin_path)
+              subprocess.run([str(lua.bin_path), 'tests/bot_autonomy_regression.lua'], check=True)
               raise SystemExit(pytest.main(['-q', '--tb=short',
                   'tests/test_datau_character.py', 'tests/test_sect_training_manifests.py',
                   'tests/test_bot_autonomy_catalog.py', 'tests/test_bot_autonomy_integration.py',
                   'tests/test_bot_autonomy_directives.py', 'tests/test_bot_autonomy_publication_order.py',
                   'bot_system/tests/test_held_handoff_lease.py', 'bot_system/tests/test_npc_identity_sync.py',
-                  'bot_system/tests/test_object_identity_sync.py']))
+                  'bot_system/tests/test_managed_supply_purchase.py', 'bot_system/tests/test_object_identity_sync.py']))
           finally:
               lua.close()
           PY
@@ -72,7 +73,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo fetch --locked --manifest-path rust-backend/Cargo.toml >"$RUNNER_TEMP/fetch-rust.log" 2>&1
-          JX6_TEST_PYTHON=$(command -v python) cargo test --offline --locked --manifest-path rust-backend/Cargo.toml -p jx6-bot-control --lib -- datau stall_stock quest_market tongkim_requests >"$RUNNER_TEMP/rust.log" 2>&1
+          JX6_TEST_PYTHON=$(command -v python) cargo test --offline --locked --manifest-path rust-backend/Cargo.toml -p jx6-bot-control --lib -- datau stall_stock quest_market tongkim_requests managed_supply_writer_journal_receipts_and_refusals >"$RUNNER_TEMP/rust.log" 2>&1
           grep -Eo '[1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/rust.log"
       - name: Compare both WORLD workers
         if: ${{ !cancelled() }}
