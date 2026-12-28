@@ -1,0 +1,92 @@
+name: Private verification
+run-name: Verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      request:
+        description: One-time request identifier
+        type: string
+        required: true
+
+permissions: {}
+
+jobs:
+  verify:
+    name: Result
+    if: github.ref == 'refs/heads/master' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    steps:
+      - name: Check
+        shell: bash
+        env:
+          REQUEST: ${{ inputs.request }}
+          PLAN: ${{ secrets.PRIVATE_CHECK_PLAN }}
+          READ_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+        run: |
+          # Keep the checkout, commands and all child output off the public log.
+          exec >/dev/null 2>&1
+          set -euo pipefail
+          umask 077
+          [[ "$GITHUB_RUN_ATTEMPT" == 1 ]]
+          ulimit -c 0
+          root=$(mktemp -d "$RUNNER_TEMP/check.XXXXXXXX")
+          trap 'rm -rf -- "$root"' EXIT
+          [[ "$REQUEST" =~ ^[a-f0-9]{32}$ && -n "$READ_TOKEN" ]]
+          [[ "$(jq -er .request <<<"$PLAN")" == "$REQUEST" ]]
+          project=$(jq -er .repository <<<"$PLAN")
+          revision=$(jq -er .revision <<<"$PLAN")
+          base=$(jq -er .base <<<"$PLAN")
+          entry=$(jq -er .entry <<<"$PLAN")
+          workspace=$(jq -er .workspace <<<"$PLAN")
+          suite=$(jq -er .suite <<<"$PLAN")
+          unset PLAN REQUEST
+          [[ "$project" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]]
+          [[ "$revision" =~ ^[0-9a-f]{40}$ && "$base" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$entry" =~ ^scripts/verify_[a-z0-9_]+\.sh$ ]]
+          [[ "$workspace" =~ ^[a-z0-9_-]+$ ]]
+          case "$suite" in
+            standard) args=(--clean-disk) ;;
+            full) args=(--full --clean-disk) ;;
+            *) exit 1 ;;
+          esac
+
+          repo="$GITHUB_REPOSITORY_OWNER/$project"
+          [[ "$(GH_TOKEN="$READ_TOKEN" gh api "repos/$repo" --jq .private)" == true ]]
+          git init --quiet "$root/source"
+          cd "$root/source"
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper= \
+            -c 'credential.helper=!f() { if test "$1" = get; then printf "username=x-access-token\npassword=%s\n" "$READ_TOKEN"; fi; }; f' \
+            fetch --quiet --depth=1 --no-tags "https://github.com/$repo.git" "$revision" "$base"
+          unset READ_TOKEN repo
+          git checkout --quiet --detach "$revision"
+          [[ "$(git rev-parse HEAD)" == "$revision" ]]
+          git cat-file -e "$base^{commit}"
+          [[ -f "$entry" && ! -L "$entry" && -f "$workspace/Cargo.lock" ]]
+
+          # No checkout credentials, Actions file commands, artifacts or shared caches.
+          unset GITHUB_ENV GITHUB_OUTPUT GITHUB_STEP_SUMMARY GITHUB_PATH GITHUB_STATE
+          export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
+          export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
+          export TZ=Asia/Ho_Chi_Minh PYTHONDONTWRITEBYTECODE=1
+          python3 -m venv "$root/env"
+          export PATH="$root/env/bin:$PATH"
+          python -m pip install --disable-pip-version-check pytest pytest-asyncio PyYAML requests Pillow
+          if [[ "$suite" == full ]]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends libmariadb-dev
+            python -m pip install --disable-pip-version-check fastapi==0.115.6 uvicorn==0.34.0 pymysql==1.1.1 cryptography==44.0.0 httpx
+          fi
+          RUSTUP_TOOLCHAIN=$(python -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["toolchain"]["channel"])' "$workspace/rust-toolchain.toml")
+          [[ "$RUSTUP_TOOLCHAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          export RUSTUP_TOOLCHAIN
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
+          cargo fetch --locked --manifest-path "$workspace/Cargo.toml"
+          if [[ "$suite" == full ]]; then
+            for lock in shared/*/Cargo.lock; do
+              cargo fetch --locked --manifest-path "${lock%/*}/Cargo.toml"
+            done
+          fi
+          export CARGO_NET_OFFLINE=true
+          bash "$entry" "${args[@]}"
