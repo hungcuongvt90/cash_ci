@@ -21,7 +21,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: 89270c68c6f28a9532c9b588cea1b02090c434fe
+          EXPECTED: 66ad4ba33d1c80e433b6ed555985eb59d047404a
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
@@ -43,7 +43,7 @@ jobs:
       - name: Python objective and recovery checks
         working-directory: source
         run: |
-          python -m pytest -q bot_system/tests/test_datau*.py bot_system/tests/test_earned_loot.py bot_system/tests/test_sect_callback_transport.py bot_system/tests/test_earned_advanced_quests.py bot_system/tests/test_stall_stock.py bot_system/tests/test_tongkim_requests.py bot_system/tests/test_task_recovery.py bot_system/tests/test_world_activity_evidence.py tests/test_bot_autonomy_bootstrap.py tests/test_bot_autonomy_transport.py tests/test_bot_autonomy_transport_integration.py >"$RUNNER_TEMP/python.log" 2>&1
+          python -m pytest -q bot_system/tests/test_datau*.py bot_system/tests/test_earned_loot.py bot_system/tests/test_sect_callback_transport.py bot_system/tests/test_earned_advanced_quests.py bot_system/tests/test_stall_stock.py bot_system/tests/test_tongkim_requests.py bot_system/tests/test_task_recovery.py bot_system/tests/test_world_activity_evidence.py tests/test_bot_autonomy_provider.py tests/test_bot_autonomy_store.py tests/test_bot_autonomy_bootstrap.py tests/test_bot_autonomy_transport.py tests/test_bot_autonomy_transport_integration.py >"$RUNNER_TEMP/python.log" 2>&1
           grep -Eo '[0-9]+ passed' "$RUNNER_TEMP/python.log" | tail -1
       - name: Native role, Lua registry and worker authorization tests
         if: ${{ !cancelled() }}
