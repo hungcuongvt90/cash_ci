@@ -21,7 +21,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: 5e0a664df28e59d0b33d2613133499bd8798253a
+          EXPECTED: 554f3911dd7f13cc5cd674d17e74812a7a05b77f
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
@@ -71,6 +71,16 @@ jobs:
               lua.close()
           PY
           grep -Eo '[0-9]+ passed' "$RUNNER_TEMP/native.log" | tail -1
+      - name: Test navigation and collision geometry on both workers
+        if: ${{ !cancelled() }}
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -B -m pytest -q bot_system/tests/test_{native_triangle_navigation,incremental_navigation_search,navigation_search_executor,corridor_progress,corridor_smoothing,autonomy_navigation_flow,process_navigation_search,movement_collision_recovery}.py >"$RUNNER_TEMP/paths.log" 2>&1
+          grep -Eo '[0-9]+ passed' "$RUNNER_TEMP/paths.log" | tail -1
+          cargo test --locked --manifest-path shared/jx6-navigation/Cargo.toml >"$RUNNER_TEMP/paths-rust.log" 2>&1
+          grep -Eo '[1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/paths-rust.log"
       - name: Rust bot tests
         if: ${{ !cancelled() }}
         working-directory: source
@@ -112,7 +122,7 @@ jobs:
           if [[ -f replay.log ]]; then
             grep -Eo '(x64|rust) world_activity (FAIL|PASS|BLOCKED)|[0-9]+ WORLD cases|[0-9]+ Python replay cases|pytest exited [0-9]+|cargo build|panicked|timed out|failed to compile|invalid input' replay.log || true
           fi
-          for file in python.log native.log rust.log merchant.log fetch-rust.log replay.log; do
+          for file in python.log paths.log paths-rust.log native.log rust.log merchant.log fetch-rust.log replay.log; do
             if [[ -f $file ]]; then
               echo "$file"
               grep -Eo 'error\[E[0-9]+\]|[0-9]+ (failed|passed|errors?|skipped)|ModuleNotFoundError|ImportError|FileNotFoundError|AssertionError|TimeoutError|PermissionError|SyntaxError|ValueError|KeyError|RuntimeError|BLOCKED' "$file" | sort | uniq -c || true
