@@ -20,7 +20,7 @@ on:
       suite:
         description: Select a Linux verification suite
         type: choice
-        options: [all, training, paired, full, workspace, quality]
+        options: [all, training, paired, full, workspace, quality, image]
         required: true
       recipient:
         description: Public age recipient for the encrypted report (age1...)
@@ -128,6 +128,20 @@ jobs:
           unset READ_TOKEN
           git checkout --quiet --detach "$PIN"
 
+      - name: Prepare a private registry session for an explicit candidate image
+        if: matrix.suite == 'image'
+        shell: bash
+        env:
+          REGISTRY_USER: ${{ secrets.REGISTRY_USERNAME }}
+          REGISTRY_PASSWORD: ${{ secrets.REGISTRY_PASSWORD }}
+          SOURCE: ${{ inputs.source }}
+        run: |
+          exec >/dev/null 2>&1
+          set -euo pipefail
+          [[ "$SOURCE" == candidate && -n "$REGISTRY_USER" && -n "$REGISTRY_PASSWORD" ]]
+          test "$(GH_TOKEN="$REGISTRY_PASSWORD" gh api /users/hungcuongvt90/packages/container/jx6-game-rust --jq .visibility)" = private
+          printf '%s' "$REGISTRY_PASSWORD" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
+
       - name: Verify the pinned tree without streaming private output
         id: tests
         shell: bash
@@ -149,7 +163,22 @@ jobs:
           ulimit -c 0
           unset GITHUB_ENV GITHUB_OUTPUT GITHUB_STEP_SUMMARY GITHUB_PATH GITHUB_STATE
           export TZ=Asia/Ho_Chi_Minh
-          bash scripts/verify_training_linux.sh "$SUITE" "$reports"
+          if [[ "$SUITE" == image ]]; then
+            python3 -B tests/audit_release_inputs.py --revision HEAD --check-worktree
+            docker buildx create --driver docker-container --use
+            docker buildx build --platform linux/amd64 --provenance=false --sbom=false \
+              --file rust-backend/Dockerfile.rust --target rust-game-runtime \
+              --cache-from type=registry,ref=ghcr.io/hungcuongvt90/jx6-cache:game-rust \
+              --tag "ghcr.io/hungcuongvt90/jx6-game-rust:training-${PIN:0:12}" \
+              --metadata-file "$reports/image.json" --push .
+            jq -er '."containerimage.digest" | test("^sha256:[0-9a-f]{64}$")' "$reports/image.json"
+          else
+            bash scripts/verify_training_linux.sh "$SUITE" "$reports"
+          fi
+
+      - name: Close the registry session
+        if: always() && matrix.suite == 'image'
+        run: docker logout ghcr.io >/dev/null 2>&1
 
       - name: Encrypt reports before upload
         id: seal
