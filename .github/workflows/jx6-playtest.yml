@@ -21,7 +21,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: 176ceccf471e99a23424921058b2fc77cee3193b
+          EXPECTED: d829599b8433f4dd54ee39261f305ea181f8a665
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
@@ -76,6 +76,10 @@ jobs:
                   'tests/test_bot_autonomy_catalog.py', 'tests/test_bot_autonomy_integration.py',
                   'tests/test_bot_autonomy_directives.py', 'tests/test_bot_autonomy_publication_order.py',
                   'tests/test_bot_autonomy_publication.py',
+                  'tests/test_tcp_bot_session.py', 'tests/test_ingress_control_fairness.py',
+                  'bot_system/tests/test_equipment_command_dispatch.py',
+                  'bot_system/tests/test_activity_ownership.py',
+                  'bot_system/tests/test_native_skill_dispatch.py',
                   'bot_system/tests/test_world_routes_and_autonomy_parity.py::test_bien_kinh_trap_approaches_stay_on_their_walkable_side', 'bot_system/tests/test_boss_town_recovery.py',
                   'bot_system/tests/test_held_handoff_lease.py', 'bot_system/tests/test_npc_identity_sync.py',
                   'bot_system/tests/test_earned_travel.py::EarnedTownSupplyTests',
@@ -145,3 +149,59 @@ jobs:
             fi
           done
           rm -rf -- "$RUNNER_TEMP/observer" "$RUNNER_TEMP/target" "$RUNNER_TEMP/tests" "$RUNNER_TEMP/evidence"
+
+  full:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      RUSTUP_TOOLCHAIN: "1.100.0"
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      CARGO_BUILD_JOBS: "2"
+      RUST_TEST_THREADS: "2"
+    steps:
+      - name: Fetch the pinned private test snapshot
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          EXPECTED: d829599b8433f4dd54ee39261f305ea181f8a665
+        run: |
+          set -euo pipefail
+          test -n "$GH_TOKEN"
+          test "$GITHUB_REPOSITORY" = hungcuongvt90/cash_ci
+          git init -q source
+          cd source
+          gh auth setup-git --hostname github.com
+          git fetch -q --depth 1 https://github.com/hungcuongvt90/jx6_linux.git "$EXPECTED" >"$RUNNER_TEMP/fetch.log" 2>&1
+          test "$(git rev-parse FETCH_HEAD)" = "$EXPECTED"
+          git checkout --quiet --detach FETCH_HEAD >"$RUNNER_TEMP/checkout.log" 2>&1
+      - name: Install the test tools
+        run: |
+          set -euo pipefail
+          rustup toolchain install 1.100.0 --profile minimal --component clippy
+          python3 -m venv "$RUNNER_TEMP/tests"
+          "$RUNNER_TEMP/tests/bin/python" -m pip install --quiet pytest pytest-asyncio pyyaml httpx -r source/docker/admin/requirements.txt >"$RUNNER_TEMP/setup.log" 2>&1
+          echo "$RUNNER_TEMP/tests/bin" >> "$GITHUB_PATH"
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target" >> "$GITHUB_ENV"
+      - name: Run both offline verifiers
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq >"$RUNNER_TEMP/packages.log" 2>&1
+          sudo apt-get install -y libmariadb-dev uuid-dev >>"$RUNNER_TEMP/packages.log" 2>&1
+          export JX6_TEST_PYTHON="$(command -v python)"
+          export JX6_NATIVE_BUILD_DIR="$RUNNER_TEMP/native-build"
+          cargo fetch --locked --manifest-path rust-backend/Cargo.toml >"$RUNNER_TEMP/deps.log" 2>&1
+          for mode in offline full; do
+            options=()
+            if [[ "$mode" == full ]]; then options+=(--full); fi
+            output="$RUNNER_TEMP/$mode.log"
+            result=0
+            ./scripts/verify_bot_autonomy.sh "${options[@]}" --clean-disk --evidence-dir "$RUNNER_TEMP/$mode" >"$output" 2>&1 || result=$?
+            echo "$mode exited $result"
+            grep -Eo '[0-9]+ (failed|passed|errors?|skipped|WORLD cases|paired cases)|error\[E[0-9]+\]|[.](rs|cpp|py):[0-9]+(:[0-9]+)?|ModuleNotFoundError|ImportError|AssertionError|PermissionError|FileNotFoundError|TimeoutError|panicked|fatal error:|undefined reference|No such file|BLOCKED' "$output" | sort | uniq -c | tail -40 || true
+            test "$result" = 0
+            grep -Fqc 'ALL REQUESTED VERIFICATION CHECKS PASSED' "$output"
+          done
