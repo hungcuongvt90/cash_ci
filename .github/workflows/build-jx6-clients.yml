@@ -1,4 +1,4 @@
-name: JX6 Native Clients
+name: Native Clients
 
 run-name: >-
   clients / ${{ inputs.TARGETS }} / ${{ inputs.REQUEST_ID }}
@@ -180,7 +180,7 @@ jobs:
           pattern: tmp-macos-slice-*
           path: slices
 
-      - name: Merge slices with lipo & build thin JX6-Client-macOS.dmg
+      - name: Merge slices with lipo and build the macOS disk image
         shell: bash
         env:
           DEFAULT_SERVER: ${{ inputs.DEFAULT_SERVER_ADDR }}
@@ -312,7 +312,7 @@ jobs:
           workspaces: source/rust-client
           key: jx6-rust-win64
 
-      - name: Build & package JX6-Rust-Client-win64.zip
+      - name: Build and package the Windows Rust client
         shell: bash
         env:
           INCLUDE_SYNC: ${{ inputs.INCLUDE_SYNC_OVERLAY }}
@@ -618,7 +618,7 @@ jobs:
           workspaces: source/rust-client
           key: jx6-rust-linux64
 
-      - name: Build & package JX6-Rust-Client-linux64.tar.gz
+      - name: Build and package the Linux Rust client
         shell: bash
         env:
           INCLUDE_SYNC: ${{ inputs.INCLUDE_SYNC_OVERLAY }}

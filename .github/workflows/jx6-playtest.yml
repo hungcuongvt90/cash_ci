@@ -1,4 +1,4 @@
-name: JX6 bot tests
+name: Bot tests
 on:
   push:
     branches: [ci/datau-playtest-d41c60753c]
