@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [native]
+        mode: [offline, full]
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -25,7 +25,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: 57ffd6141299122187fdfc616105dd83d4b14206
+          EXPECTED: c127b8e2baf4353c4d6f25d224c9be99f29e51af
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
@@ -44,7 +44,7 @@ jobs:
           "$RUNNER_TEMP/tests/bin/python" -m pip install --quiet pytest pytest-asyncio pyyaml httpx requests aiohttp websockets -r source/docker/admin/requirements.txt >"$RUNNER_TEMP/setup.log" 2>&1
           echo "$RUNNER_TEMP/tests/bin" >> "$GITHUB_PATH"
           echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target" >> "$GITHUB_ENV"
-      - name: Check saved records
+      - name: Run both offline verifiers
         working-directory: source
         shell: bash
         run: |
@@ -53,24 +53,49 @@ jobs:
           sudo apt-get install -y libmariadb-dev uuid-dev >>"$RUNNER_TEMP/packages.log" 2>&1
           export JX6_TEST_PYTHON="$(command -v python)"
           export JX6_NATIVE_BUILD_DIR="$RUNNER_TEMP/native-build"
-          export JX6_DATAU_NATIVE_LOG="$RUNNER_TEMP/records"
-          make -C gameserver-port build BUILD_DIR="$JX6_NATIVE_BUILD_DIR" BUILD_ARGS="--test-only-contract datau_merchant_handoff" >"$RUNNER_TEMP/results" 2>&1
-          python - "$JX6_DATAU_NATIVE_LOG" 2>"$RUNNER_TEMP/analysis" <<'PY'
-          from scripts.compare_datau_progress import payout_checkpoints
+          cargo fetch --locked --manifest-path rust-backend/Cargo.toml >"$RUNNER_TEMP/deps.log" 2>&1
+          for mode in ${{ matrix.mode }}; do
+            options=()
+            if [[ "$mode" == full ]]; then options+=(--full); fi
+            output="$RUNNER_TEMP/$mode.log"
+            result=0
+            ./scripts/verify_bot_autonomy.sh "${options[@]}" --clean-disk --evidence-dir "$RUNNER_TEMP/$mode" >"$output" 2>&1 || result=$?
+            echo "$mode exited $result"
+            if [[ "$result" != 0 ]]; then
+              python - "$output" <<'PY'
+          import hashlib, re, sys
           from pathlib import Path
-          from itertools import zip_longest
-          import hashlib, sys
-          lines=Path(sys.argv[1]).read_bytes().splitlines()
-          ok=True
-          for suite,expected in enumerate(payout_checkpoints()):
-              tag=expected[0].split()[0]
-              found=[row for row in lines if tag in row]
-              print("Set",suite,"counts",len(found),len(expected))
-              for idx,(row,ref) in enumerate(zip_longest(found,expected,fillvalue=b"")):
-                  if row==ref:
-                      continue
-                  ok=False
-                  diff=[(k,hashlib.sha256(v).hexdigest()[:12]) for k,(v,w) in enumerate(zip_longest(row.split(),ref.split(),fillvalue=b"")) if v!=w]
-                  print("Record",idx,"sizes",len(row.split()),len(ref.split()),"offset",row.find(tag),"deltas",diff[:12])
-          sys.exit(0 if ok else 1)
+          lines = Path(sys.argv[1]).read_text(errors='replace').splitlines()
+          categories = re.compile(r'fatal error:|error:|undefined reference|No such file|conflicting declaration|undeclared|not declared|has no member|was not declared|incomplete type|invalid conversion|cannot bind|ambiguous|cannot find|static assertion failed|AssertionError|Assertion |Segmentation fault|Aborted|Killed|exit status [0-9]+|Permission denied|No space left|timed out|[0-9]+ failed|panicked at')
+          locations = re.compile(r'[.](?:rs|py|cpp|hpp|h|cc|c):[0-9]+(?::[0-9]+)?')
+          levels = [i for i in range(1,len(lines)-1) if lines[i].startswith('  ') and lines[i-1].startswith('==========') and lines[i+1].startswith('==========')]
+          print('Completed sections',max(0,len(levels)-1))
+          tools = re.compile(r'error:|FAILED|AssertionError|ImportError|KeyError|FileNotFoundError|ValueError|AttributeError|RuntimeError|TypeError|ModuleNotFoundError|PermissionError|TimeoutError|not found|No such file|No space left|panicked|[0-9]+ (?:passed|failed|errors|skipped)|[Ee]rror [0-9]+|SIG[A-Z]{3,5}|undefined reference|failed to run|killed|not installed|requires|mismatch|unexpected|does not match|missing|[Rr]efuse|[Ii]nvalid|stale|[Dd]iffer|Traceback|^E +assert|^E +[+><!=-]+')
+          def summarize(lines):
+              for line in lines[-25:]:
+                  files = re.findall(r'([a-zA-Z0-9_]+\.(?:cpp|py|rs|cc|c|sh|lua))\b',line)
+                  sequence = re.findall(r'(?::|line )([0-9]{1,6})\b',line)
+                  print('detail',hashlib.sha256(line.encode()).hexdigest()[:12],[hashlib.sha256(name.encode()).hexdigest()[:12] for name in files][:3],sequence[:4],[x.strip() for x in tools.findall(line)][:6])
+          summarize(lines)
+          for name in Path('/').joinpath(__import__('os').environ['JX6_NATIVE_BUILD_DIR']).glob('datau.*/*.log'):
+              tail = name.read_text(errors='replace').splitlines()[-32:]
+              print('test log',hashlib.sha256(name.name.encode()).hexdigest()[:12],len(tail))
+              if any('failed' in l and '0 failed' not in l or 'Traceback' in l for l in tail):
+                  summarize(tail)
+          failures = [l for l in lines if categories.search(l)]
+          print('Failure records',len(failures))
+          for line in failures[:8]+failures[-8:]:
+              identifiers = re.findall(r'([a-zA-Z0-9_]+\.(?:cpp|py|rs|cc|c)):\d+',line)
+              print('source checksums', [hashlib.sha256(name.encode()).hexdigest()[:12] for name in identifiers][:3])
+              print('category', [m.group(0) if not m.group(0).startswith('Assertion ') else 'assert' for m in categories.finditer(line)][:4], locations.findall(line)[:4])
+          print('Final locations',locations.findall('\n'.join(lines[-40:]))[-10:])
           PY
+            fi
+            grep -Eo '[0-9]+ (failed|passed|errors?|skipped|WORLD cases|paired cases)|error\[E[0-9]+\]|[.](rs|cpp|py):[0-9]+(:[0-9]+)?|ModuleNotFoundError|ImportError|AssertionError|PermissionError|FileNotFoundError|TimeoutError|panicked|fatal error:|undefined reference|No such file|BLOCKED' "$output" | sort | uniq -c | tail -40 || true
+            grep -Eo '^simulation (x64|rust) (world_activity|navigation|death|training|sect|advanced|datau|tongkim|ctc|boss|resupply|pvp|team|fengling|liendau|vuotai) (FAIL|PASS|BLOCKED)|pytest exited [0-9]+|pytest timed out|[0-9]+/[0-9]+ Rust replay cases' "$output" || true
+            if [[ "$result" != 0 && -d "$RUNNER_TEMP/$mode" ]]; then
+              find "$RUNNER_TEMP/$mode" -name '*.log' -exec cat {} + | grep -Eo 'error\[E[0-9]+\]|[.](py|rs|h|cpp):[0-9]+(:[0-9]+)?|AssertionError|ModuleNotFoundError|ImportError|FileNotFoundError|TimeoutError|ValueError|KeyError|PermissionError|NameError|TypeError|RuntimeError|AttributeError|[0-9]+ (skipped|failed|errors?)|not found|No such file|panicked|[0-9]+ ignored|timed out|unrecognized arguments' | sort | uniq -c | tail -40 || true
+            fi
+            test "$result" = 0
+            grep -Fqc 'ALL REQUESTED VERIFICATION CHECKS PASSED' "$output"
+          done
