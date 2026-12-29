@@ -25,7 +25,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: d829599b8433f4dd54ee39261f305ea181f8a665
+          EXPECTED: 1a98533b6df3e29edacd5af6c5304cd9a9820446
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
@@ -61,6 +61,20 @@ jobs:
             result=0
             ./scripts/verify_bot_autonomy.sh "${options[@]}" --clean-disk --evidence-dir "$RUNNER_TEMP/$mode" >"$output" 2>&1 || result=$?
             echo "$mode exited $result"
+            if [[ "$result" != 0 ]]; then
+              python - "$output" <<'PY'
+          import re, sys
+          from pathlib import Path
+          lines = Path(sys.argv[1]).read_text(errors='replace').splitlines()
+          categories = re.compile(r'fatal error:|error:|undefined reference|No such file|conflicting declaration|undeclared|not declared|has no member|was not declared|incomplete type|invalid conversion|cannot bind|ambiguous|cannot find|static assertion failed|AssertionError|Assertion |Segmentation fault|Aborted|Killed|exit status [0-9]+|Permission denied|No space left|timed out|[0-9]+ failed|panicked at')
+          locations = re.compile(r'[.](?:rs|py|cpp|hpp|h|cc|c):[0-9]+(?::[0-9]+)?')
+          failures = [l for l in lines if categories.search(l)]
+          print('Failure records',len(failures))
+          for line in failures[:8]+failures[-8:]:
+              print('category', [m.group(0) if not m.group(0).startswith('Assertion ') else 'assert' for m in categories.finditer(line)][:4], locations.findall(line)[:4])
+          print('Final locations',locations.findall('\n'.join(lines[-40:]))[-10:])
+          PY
+            fi
             grep -Eo '[0-9]+ (failed|passed|errors?|skipped|WORLD cases|paired cases)|error\[E[0-9]+\]|[.](rs|cpp|py):[0-9]+(:[0-9]+)?|ModuleNotFoundError|ImportError|AssertionError|PermissionError|FileNotFoundError|TimeoutError|panicked|fatal error:|undefined reference|No such file|BLOCKED' "$output" | sort | uniq -c | tail -40 || true
             grep -Eo '^simulation (x64|rust) (world_activity|navigation|death|training|sect|advanced|datau|tongkim|ctc|boss|resupply|pvp|team|fengling|liendau|vuotai) (FAIL|PASS|BLOCKED)|pytest exited [0-9]+|pytest timed out|[0-9]+/[0-9]+ Rust replay cases' "$output" || true
             if [[ "$result" != 0 && -d "$RUNNER_TEMP/$mode" ]]; then
