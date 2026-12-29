@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [full]
+        mode: [offline, full]
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -25,7 +25,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: 1161293315eb38d6a4387fdb1e312f32aa46cc68
+          EXPECTED: 2b57016d4a024b58c55d91c40e428a692e9cf144
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
