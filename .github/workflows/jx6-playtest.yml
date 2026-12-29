@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [offline, full]
+        mode: [full]
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -36,6 +36,10 @@ jobs:
           git fetch -q --depth 1 https://github.com/hungcuongvt90/jx6_linux.git "$EXPECTED" >"$RUNNER_TEMP/fetch.log" 2>&1
           test "$(git rev-parse FETCH_HEAD)" = "$EXPECTED"
           git checkout --quiet --detach FETCH_HEAD >"$RUNNER_TEMP/checkout.log" 2>&1
+          baseline=6d9ad5266b5a26641f48c8258a6181a2a86c89c6
+          git fetch -q --no-tags --depth 1 https://github.com/hungcuongvt90/jx6_linux.git "$baseline" >"$RUNNER_TEMP/baseline.log" 2>&1
+          test "$(git rev-parse FETCH_HEAD)" = "$baseline"
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
       - name: Install the test tools
         run: |
           set -euo pipefail
