@@ -21,7 +21,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: 66ad4ba33d1c80e433b6ed555985eb59d047404a
+          EXPECTED: 176ceccf471e99a23424921058b2fc77cee3193b
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
@@ -40,6 +40,19 @@ jobs:
           "$RUNNER_TEMP/tests/bin/python" -m pip install --quiet pytest pytest-asyncio pyyaml
           echo "$RUNNER_TEMP/tests/bin" >> "$GITHUB_PATH"
           echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target" >> "$GITHUB_ENV"
+      - name: Verify native observation contract on Linux
+        if: ${{ !cancelled() }}
+        working-directory: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          (
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends uuid-dev libmariadb-dev
+            LC_ALL=C tar -xzf docker/gbk-assets.tar.gz
+            JX6_BUILD_JOBS=2 python gameserver-port/build.py --source-root gameserver-port/upstream-linux --build-dir "$RUNNER_TEMP/observer" --test-only-contract autonomy_native_telemetry --test-artifact-retention compact
+          ) >"$RUNNER_TEMP/telemetry.log" 2>&1
+          grep -Fc 'Test-only native contract passed (autonomy_native_telemetry)' "$RUNNER_TEMP/telemetry.log"
       - name: Python objective and recovery checks
         working-directory: source
         run: |
@@ -122,10 +135,13 @@ jobs:
           if [[ -f replay.log ]]; then
             grep -Eo '(x64|rust) world_activity (FAIL|PASS|BLOCKED)|[0-9]+ WORLD cases|[0-9]+ Python replay cases|pytest exited [0-9]+|cargo build|panicked|timed out|failed to compile|invalid input' replay.log || true
           fi
+          if [[ -f telemetry.log ]]; then
+            grep -Eo '[.](cpp|py|h):[0-9]+(:[0-9]+)?|error:|fatal error:|undefined reference|Aborted|[0-9]+ failed|[0-9]+ passed|SIG[A-Z]{3,6}|AssertionError|SyntaxError|No such file' telemetry.log | sort | uniq -c | tail -25 || true
+          fi
           for file in python.log paths.log paths-rust.log native.log rust.log merchant.log fetch-rust.log replay.log; do
             if [[ -f $file ]]; then
               echo "$file"
               grep -Eo 'error\[E[0-9]+\]|[0-9]+ (failed|passed|errors?|skipped)|ModuleNotFoundError|ImportError|FileNotFoundError|AssertionError|TimeoutError|PermissionError|SyntaxError|ValueError|KeyError|RuntimeError|BLOCKED' "$file" | sort | uniq -c || true
             fi
           done
-          rm -rf -- "$RUNNER_TEMP/target" "$RUNNER_TEMP/tests" "$RUNNER_TEMP/evidence"
+          rm -rf -- "$RUNNER_TEMP/observer" "$RUNNER_TEMP/target" "$RUNNER_TEMP/tests" "$RUNNER_TEMP/evidence"
