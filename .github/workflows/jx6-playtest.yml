@@ -25,7 +25,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: 2b57016d4a024b58c55d91c40e428a692e9cf144
+          EXPECTED: 278c7b5c3fea6efa2933223e1dbe79f159ccedd4
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
