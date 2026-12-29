@@ -21,7 +21,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: a039461fca04eb7b4ef4a439c06532b1df8336b1
+          EXPECTED: 1555a5c715333ca265f55f93f6604017514bf79a
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
@@ -75,7 +75,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo fetch --locked --manifest-path rust-backend/Cargo.toml >"$RUNNER_TEMP/fetch-rust.log" 2>&1
-          JX6_TEST_PYTHON=$(command -v python) cargo test --offline --locked --manifest-path rust-backend/Cargo.toml -p jx6-bot-control --lib -- datau stall_stock quest_market tongkim_requests native_supply managed_supply_writer_journal_receipts_and_refusals >"$RUNNER_TEMP/rust.log" 2>&1
+          JX6_TEST_PYTHON=$(command -v python) cargo test --offline --locked --manifest-path rust-backend/Cargo.toml -p jx6-bot-control --lib -- datau stall_stock quest_market tongkim_requests native_supply managed_supply_writer_journal_receipts_and_refusals authenticated_datau_requires_current_tasks_and_quest_capability_through_dispatch >"$RUNNER_TEMP/rust.log" 2>&1
           grep -Eo '[1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/rust.log"
       - name: Compare both WORLD workers
         if: ${{ !cancelled() }}
