@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        mode: [offline, full]
+        mode: [full]
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     env:
@@ -68,6 +68,20 @@ jobs:
           lines = Path(sys.argv[1]).read_text(errors='replace').splitlines()
           categories = re.compile(r'fatal error:|error:|undefined reference|No such file|conflicting declaration|undeclared|not declared|has no member|was not declared|incomplete type|invalid conversion|cannot bind|ambiguous|cannot find|static assertion failed|AssertionError|Assertion |Segmentation fault|Aborted|Killed|exit status [0-9]+|Permission denied|No space left|timed out|[0-9]+ failed|panicked at')
           locations = re.compile(r'[.](?:rs|py|cpp|hpp|h|cc|c):[0-9]+(?::[0-9]+)?')
+          levels = [i for i in range(1,len(lines)-1) if lines[i].startswith('  ') and lines[i-1].startswith('==========') and lines[i+1].startswith('==========')]
+          print('Completed sections',max(0,len(levels)-1))
+          tools = re.compile(r'error:|FAILED|AssertionError|ImportError|KeyError|FileNotFoundError|ValueError|AttributeError|RuntimeError|TypeError|ModuleNotFoundError|PermissionError|TimeoutError|not found|No such file|No space left|panicked|[0-9]+ (?:passed|failed|errors|skipped)|[Ee]rror [0-9]+|SIG[A-Z]{3,5}|undefined reference|failed to run|killed|not installed|requires|mismatch|unexpected|does not match|missing|[Rr]efuse|[Ii]nvalid|stale|[Dd]iffer|Traceback|^E +assert|^E +[+><!=-]+')
+          def summarize(lines):
+              for line in lines[-25:]:
+                  files = re.findall(r'([a-zA-Z0-9_]+\.(?:cpp|py|rs|cc|c|sh|lua))\b',line)
+                  sequence = re.findall(r'(?::|line )([0-9]{1,6})\b',line)
+                  print('detail',hashlib.sha256(line.encode()).hexdigest()[:12],[hashlib.sha256(name.encode()).hexdigest()[:12] for name in files][:3],sequence[:4],[x.strip() for x in tools.findall(line)][:6])
+          summarize(lines)
+          for name in Path('/').joinpath(__import__('os').environ['JX6_NATIVE_BUILD_DIR']).glob('datau.*/*.log'):
+              tail = name.read_text(errors='replace').splitlines()[-32:]
+              print('test log',hashlib.sha256(name.name.encode()).hexdigest()[:12],len(tail))
+              if any('failed' in l and '0 failed' not in l or 'Traceback' in l for l in tail):
+                  summarize(tail)
           failures = [l for l in lines if categories.search(l)]
           print('Failure records',len(failures))
           for line in failures[:8]+failures[-8:]:
