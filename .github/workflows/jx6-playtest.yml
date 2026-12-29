@@ -1,4 +1,5 @@
 name: Bot tests
+run-name: Bot tests / ${{ github.run_number }}
 on:
   push:
     branches: [ci/datau-playtest-d41c60753c]
