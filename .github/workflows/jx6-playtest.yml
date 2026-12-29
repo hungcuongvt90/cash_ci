@@ -25,7 +25,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: 1a98533b6df3e29edacd5af6c5304cd9a9820446
+          EXPECTED: 57ffd6141299122187fdfc616105dd83d4b14206
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
@@ -63,7 +63,7 @@ jobs:
             echo "$mode exited $result"
             if [[ "$result" != 0 ]]; then
               python - "$output" <<'PY'
-          import re, sys
+          import hashlib, re, sys
           from pathlib import Path
           lines = Path(sys.argv[1]).read_text(errors='replace').splitlines()
           categories = re.compile(r'fatal error:|error:|undefined reference|No such file|conflicting declaration|undeclared|not declared|has no member|was not declared|incomplete type|invalid conversion|cannot bind|ambiguous|cannot find|static assertion failed|AssertionError|Assertion |Segmentation fault|Aborted|Killed|exit status [0-9]+|Permission denied|No space left|timed out|[0-9]+ failed|panicked at')
@@ -71,6 +71,8 @@ jobs:
           failures = [l for l in lines if categories.search(l)]
           print('Failure records',len(failures))
           for line in failures[:8]+failures[-8:]:
+              identifiers = re.findall(r'([a-zA-Z0-9_]+\.(?:cpp|py|rs|cc|c)):\d+',line)
+              print('source checksums', [hashlib.sha256(name.encode()).hexdigest()[:12] for name in identifiers][:3])
               print('category', [m.group(0) if not m.group(0).startswith('Assertion ') else 'assert' for m in categories.finditer(line)][:4], locations.findall(line)[:4])
           print('Final locations',locations.findall('\n'.join(lines[-40:]))[-10:])
           PY
