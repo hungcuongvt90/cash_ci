@@ -1,4 +1,4 @@
-name: JX6 training verification
+name: Training verification
 run-name: Training verification / ${{ inputs.suite }} / ${{ inputs.request_id }}
 
 on:

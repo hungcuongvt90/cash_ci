@@ -1,4 +1,4 @@
-name: JX6 client checks
+name: Client checks
 
 on:
   workflow_dispatch:

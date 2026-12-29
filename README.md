@@ -9,7 +9,7 @@ Configure `SOURCE_REPO_READ_TOKEN` with read access to the private source
 repository. The workflow uses the repository `GITHUB_TOKEN` with package-write
 permission unless `REGISTRY_USERNAME` and `REGISTRY_PASSWORD` are configured.
 
-## JX6 training verification
+## Training verification
 
 The repository owner can dispatch `verify-jx6-training.yml` from `master`.
 Supply the full commit ID and select `x64` or `candidate`. A candidate must

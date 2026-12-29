@@ -1,4 +1,4 @@
-name: JX6 Images
+name: Images
 
 run-name: >-
   ${{ inputs.PIPELINE_ACTION }} / ${{ inputs.DEPLOY_COMPONENT }} /
