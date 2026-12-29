@@ -21,7 +21,7 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: 1555a5c715333ca265f55f93f6604017514bf79a
+          EXPECTED: eac75826302b1fb49b56d0c93110cbc994fa19b2
         run: |
           set -euo pipefail
           test -n "$GH_TOKEN"
@@ -62,6 +62,7 @@ jobs:
                   'tests/test_datau_character.py', 'tests/test_sect_training_manifests.py',
                   'tests/test_bot_autonomy_catalog.py', 'tests/test_bot_autonomy_integration.py',
                   'tests/test_bot_autonomy_directives.py', 'tests/test_bot_autonomy_publication_order.py',
+                  'tests/test_bot_autonomy_publication.py', 'bot_system/tests/test_boss_town_recovery.py',
                   'bot_system/tests/test_held_handoff_lease.py', 'bot_system/tests/test_npc_identity_sync.py',
                   'bot_system/tests/test_earned_travel.py::EarnedTownSupplyTests',
                   'bot_system/tests/test_managed_supply_purchase.py', 'bot_system/tests/test_object_identity_sync.py']))
@@ -77,6 +78,13 @@ jobs:
           cargo fetch --locked --manifest-path rust-backend/Cargo.toml >"$RUNNER_TEMP/fetch-rust.log" 2>&1
           JX6_TEST_PYTHON=$(command -v python) cargo test --offline --locked --manifest-path rust-backend/Cargo.toml -p jx6-bot-control --lib -- datau stall_stock quest_market tongkim_requests native_supply managed_supply_writer_journal_receipts_and_refusals authenticated_datau_requires_current_tasks_and_quest_capability_through_dispatch >"$RUNNER_TEMP/rust.log" 2>&1
           grep -Eo '[1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/rust.log"
+      - name: Compare merchant payments across both workers
+        if: ${{ !cancelled() }}
+        working-directory: source
+        run: |
+          set -euo pipefail
+          JX6_TEST_PYTHON=$(command -v python) cargo test --offline --locked --manifest-path rust-backend/Cargo.toml -p jx6-bot-control --test boss_town_recovery -- merchant_order_stock_and_payment_races_match_python >"$RUNNER_TEMP/merchant.log" 2>&1
+          grep -Eo '[1-9][0-9]* passed; 0 failed' "$RUNNER_TEMP/merchant.log"
       - name: Compare both WORLD workers
         if: ${{ !cancelled() }}
         working-directory: source
@@ -103,7 +111,7 @@ jobs:
           if [[ -f replay.log ]]; then
             grep -Eo '(x64|rust) world_activity (FAIL|PASS|BLOCKED)|[0-9]+ WORLD cases|[0-9]+ Python replay cases|pytest exited [0-9]+|cargo build|panicked|timed out|failed to compile|invalid input' replay.log || true
           fi
-          for file in python.log native.log rust.log fetch-rust.log replay.log; do
+          for file in python.log native.log rust.log merchant.log fetch-rust.log replay.log; do
             if [[ -f $file ]]; then
               echo "$file"
               grep -Eo 'error\[E[0-9]+\]|[0-9]+ (failed|passed|errors?|skipped)|ModuleNotFoundError|ImportError|FileNotFoundError|AssertionError|TimeoutError|PermissionError|SyntaxError|ValueError|KeyError|RuntimeError|BLOCKED' "$file" | sort | uniq -c || true
