@@ -14,16 +14,23 @@ permissions: {}
 jobs:
   verify:
     name: Result
-    if: github.ref == 'refs/heads/master' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    if: github.ref == 'refs/heads/ci/check-a40d86fc4774' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
     runs-on: ubuntu-24.04
-    timeout-minutes: 300
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        batch: [0]
     steps:
       - name: Check
         shell: bash
         env:
+          BATCH: ${{ matrix.batch }}
           REQUEST: ${{ inputs.request }}
-          PLAN: ${{ secrets.PRIVATE_CHECK_PLAN }}
+          PLAN: ${{ secrets.CHECK_A40D86FC4774_PLAN }}
           READ_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          PART_00: ${{ secrets.CHECK_A40D86FC4774_DATA_00 }}
+          PART_01: ${{ secrets.CHECK_A40D86FC4774_DATA_01 }}
         run: |
           # Keep the checkout, commands and all child output off the public log.
           exec >/dev/null 2>&1
@@ -41,23 +48,28 @@ jobs:
           entry=$(jq -er .entry <<<"$PLAN")
           workspace=$(jq -er .workspace <<<"$PLAN")
           suite=$(jq -er .suite <<<"$PLAN")
-          if [[ "$suite" == images ]]; then
-            recipe=$(jq -er .recipe <<<"$PLAN")
-            targets=$(jq -er '.targets | arrays | select(length == 2 and (unique | length) == 2 and all(.[]; type == "string")) | join(" ")' <<<"$PLAN")
-            [[ "$recipe" =~ ^Dockerfile\.[a-z0-9_-]+$ ]] || exit 1
-            [[ "$targets" =~ ^[a-z][a-z0-9_-]+\ [a-z][a-z0-9_-]+$ ]] || exit 1
-          fi
+
+          tree=$(jq -er .tree <<<"$PLAN")
+          digest=$(jq -er .sha256 <<<"$PLAN")
+          [[ "$tree" =~ ^[0-9a-f]{40}$ && "$digest" =~ ^[0-9a-f]{64}$ ]] || exit 1
+          [[ "$suite" = images && "$BATCH" =~ ^[01]$ ]] || exit 1
+          jq -er .probe <<<"$PLAN" | base64 -d |gzip -d > "$root/check"
+          printf '%s  %s\n' 'ad787bf6ccd820a1f2f4281e48de746458e83b844a837d57c3e83652f9911112' "$root/check" | sha256sum --check --quiet -
+          bash -n "$root/check"
+          jq -er .certificate <<<"$PLAN" >"$root/receiver.crt"
+          build=$(jq -cer --argjson key "$BATCH" '.builds[$key] | select(length == 2)' <<<"$PLAN")
+          bundle="$root/change.bundle"
+          for key in PART_00 PART_01; do
+            [[ -n "${!key}" ]] || exit 1
+            printf '%s' "${!key}"
+          done | base64 --decode >"$bundle"
+          unset PART_00 PART_01
+          printf '%s  %s\n' "$digest" "$bundle" | sha256sum --check --quiet -
           unset PLAN REQUEST
           [[ "$project" =~ ^[a-zA-Z0-9_][a-zA-Z0-9_.-]*$ ]] || exit 1
           [[ "$revision" =~ ^[0-9a-f]{40}$ && "$base" =~ ^[0-9a-f]{40}$ ]] || exit 1
           [[ "$entry" =~ ^scripts/verify_[a-z0-9_]+\.sh$ ]] || exit 1
           [[ "$workspace" =~ ^[a-z0-9_-]+$ ]] || exit 1
-          case "$suite" in
-            standard) args=(--clean-disk) ;;
-            full) args=(--full --clean-disk) ;;
-            images) args=() ;;
-            *) exit 1 ;;
-          esac
 
           repo="$GITHUB_REPOSITORY_OWNER/$project"
           [[ "$(GH_TOKEN="$READ_TOKEN" gh api "repos/$repo" --jq .private)" == true ]] || exit 1
@@ -65,55 +77,36 @@ jobs:
           cd "$root/source"
           GIT_TERMINAL_PROMPT=0 git -c credential.helper= \
             -c 'credential.helper=!f() { if test "$1" = get; then printf "username=x-access-token\npassword=%s\n" "$READ_TOKEN"; fi; }; f' \
-            fetch --quiet --depth=1 --no-tags "https://github.com/$repo.git" "$revision" "$base"
+            fetch --quiet --depth=1 --no-tags "https://github.com/$repo.git" "$base"
           unset READ_TOKEN repo
-          git checkout --quiet --detach "$revision"
+          [[ "$(git rev-parse FETCH_HEAD)" == "$base" ]] || exit 1
+          git bundle verify "$bundle"
+          git bundle unbundle "$bundle"
+          [[ "$(git rev-parse "$revision^")" == "$base" ]] || exit 1
+          [[ "$(git rev-parse "$revision^{tree}")" == "$tree" ]] || exit 1
+          test "$(stat -c %a "$root")" = 700 && (umask 022 && git checkout --quiet --detach "$revision")
+          git diff --quiet && git diff --cached --quiet || exit 1
           [[ "$(git rev-parse HEAD)" == "$revision" ]] || exit 1
           git cat-file -e "$base^{commit}"
           [[ -f "$entry" && ! -L "$entry" && -f "$workspace/Cargo.lock" ]] || exit 1
 
-          # No checkout credentials, Actions file commands, artifacts or shared caches.
           unset GITHUB_ENV GITHUB_OUTPUT GITHUB_STEP_SUMMARY GITHUB_PATH GITHUB_STATE
-          if [[ "$suite" == images ]]; then
-            file="$workspace/$recipe"
-            [[ -f "$file" && ! -L "$file" && -f "$file.dockerignore" && ! -L "$file.dockerignore" ]] || exit 1
-            read -r -a stages <<<"$targets"
-            builder="check-$GITHUB_RUN_ID"
-            docker buildx create --name "$builder" --driver docker-container
-            cleanup_builder() {
-              local status=$?
-              docker buildx rm "$builder" || status=1
-              rm -rf -- "$root" || status=1
-              exit "$status"
-            }
-            trap cleanup_builder EXIT
-            for stage in "${stages[@]}"; do
-              docker buildx build --builder "$builder" --platform linux/amd64 \
-                --file "$file" --target "$stage" --output type=cacheonly \
-                --provenance=false --sbom=false .
-            done
-            exit 0
-          fi
-          export CARGO_BUILD_JOBS=2 CARGO_INCREMENTAL=0 RUST_TEST_THREADS=1
-          export CARGO_PROFILE_DEV_DEBUG=0 CARGO_PROFILE_TEST_DEBUG=0
-          export TZ=Asia/Ho_Chi_Minh PYTHONDONTWRITEBYTECODE=1
-          python3 -m venv "$root/env"
-          export PATH="$root/env/bin:$PATH"
-          python -m pip install --disable-pip-version-check pytest pytest-asyncio PyYAML requests Pillow
-          if [[ "$suite" == full ]]; then
-            sudo apt-get update -qq
-            sudo apt-get install -y --no-install-recommends libmariadb-dev
-            python -m pip install --disable-pip-version-check fastapi==0.115.6 uvicorn==0.34.0 pymysql==1.1.1 cryptography==44.0.0 httpx
-          fi
-          RUSTUP_TOOLCHAIN=$(python -c 'import sys,tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["toolchain"]["channel"])' "$workspace/rust-toolchain.toml")
-          [[ "$RUSTUP_TOOLCHAIN" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || exit 1
-          export RUSTUP_TOOLCHAIN
-          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component clippy,rustfmt
-          cargo fetch --locked --manifest-path "$workspace/Cargo.toml"
-          if [[ "$suite" == full ]]; then
-            for lock in shared/*/Cargo.lock; do
-              cargo fetch --locked --manifest-path "${lock%/*}/Cargo.toml"
-            done
-          fi
-          export CARGO_NET_OFFLINE=true
-          bash "$entry" "${args[@]}"
+          rc=0
+          bash "$root/check" "$root" "$BATCH" "$revision" "$tree" >"$root/out" 2>&1 || rc=$?
+          mkdir -p reports
+          printf '%s %s %s %s\n' "$revision" "$tree" "$BATCH" "$rc" >reports/identity
+          if ((rc)); then tail -c 2048 "$root/out" >reports/status; fi
+          (cd reports; sha256sum * > "$root/receipts.sha256")
+          mv "$root/receipts.sha256" reports/
+          tar -C reports -czf - . | openssl cms -encrypt -binary -aes-256-gcm -outform DER -out "$RUNNER_TEMP/result.cms" "$root/receiver.crt"
+          test -s "$RUNNER_TEMP/result.cms"
+          exit "$rc"
+      - name: Result
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: result-${{ matrix.batch }}
+          path: ${{ runner.temp }}/result.cms
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
