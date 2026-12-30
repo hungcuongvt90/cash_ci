@@ -17,7 +17,7 @@ jobs:
       - name: Check private revision
         shell: bash
         env:
-          PIN: 7ce445affa4bd9d2c99a76a193256d5617e16c9b
+          PIN: 96942859e14f8c9787802d5b9e1a32729eb20048
           READ_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
         run: |
           set -euo pipefail
