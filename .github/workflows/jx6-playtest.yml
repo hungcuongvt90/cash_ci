@@ -1,105 +1,99 @@
 name: Bot tests
-run-name: Bot tests / ${{ github.run_number }}
+run-name: Isolated gameplay / ${{ github.run_number }}
 on:
   push:
     branches: [ci/datau-playtest-d41c60753c]
-permissions:
-  contents: read
+permissions: {}
 jobs:
-  rerun:
+  gameplay:
+    if: github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
-        mode: [offline, full]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    env:
-      RUSTUP_TOOLCHAIN: "1.100.0"
-      CARGO_INCREMENTAL: "0"
-      CARGO_PROFILE_DEV_DEBUG: "0"
-      CARGO_PROFILE_TEST_DEBUG: "0"
-      CARGO_BUILD_JOBS: "2"
-      RUST_TEST_THREADS: "2"
+        stack: [x64, rust]
     steps:
-      - name: Fetch the pinned private test snapshot
+      - name: Check private revision
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
-          EXPECTED: 1e4d126b6a27b0021a7443b81e3faba6a83d06b2
+          PIN: 7ce445affa4bd9d2c99a76a193256d5617e16c9b
+          READ_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
         run: |
           set -euo pipefail
-          test -n "$GH_TOKEN"
+          exec >/dev/null 2>&1
+          test -n "$READ_TOKEN"
           test "$GITHUB_REPOSITORY" = hungcuongvt90/cash_ci
+          repo="$GITHUB_REPOSITORY_OWNER/jx6_linux"
+          test "$(GH_TOKEN="$READ_TOKEN" gh api "repos/$repo" --jq .private)" = true
           git init -q source
           cd source
-          gh auth setup-git --hostname github.com
-          git fetch -q --depth 1 https://github.com/hungcuongvt90/jx6_linux.git "$EXPECTED" >"$RUNNER_TEMP/fetch.log" 2>&1
-          test "$(git rev-parse FETCH_HEAD)" = "$EXPECTED"
-          git checkout --quiet --detach FETCH_HEAD >"$RUNNER_TEMP/checkout.log" 2>&1
-          baseline=6d9ad5266b5a26641f48c8258a6181a2a86c89c6
-          git fetch -q --no-tags --depth 1 https://github.com/hungcuongvt90/jx6_linux.git "$baseline" >"$RUNNER_TEMP/baseline.log" 2>&1
-          test "$(git rev-parse FETCH_HEAD)" = "$baseline"
-          test "$(git rev-parse HEAD)" = "$EXPECTED"
-      - name: Install the test tools
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper= \
+            -c 'credential.helper=!f() { if test "$1" = get; then printf "username=x-access-token\npassword=%s\n" "$READ_TOKEN"; fi; }; f' \
+            fetch -q --no-tags --depth 1 "https://github.com/$repo.git" "$PIN"
+          unset READ_TOKEN
+          git checkout --quiet --detach FETCH_HEAD
+          test "$(git rev-parse HEAD)" = "$PIN"
+      - name: Build and verify a disposable stack
+        id: test
+        working-directory: source
+        shell: bash
+        env:
+          STACK: ${{ matrix.stack }}
         run: |
           set -euo pipefail
-          rustup toolchain install 1.100.0 --profile minimal --component clippy
-          python3 -m venv "$RUNNER_TEMP/tests"
-          "$RUNNER_TEMP/tests/bin/python" -m pip install --quiet pytest pytest-asyncio pyyaml httpx requests aiohttp websockets -r source/docker/admin/requirements.txt >"$RUNNER_TEMP/setup.log" 2>&1
-          echo "$RUNNER_TEMP/tests/bin" >> "$GITHUB_PATH"
-          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/target" >> "$GITHUB_ENV"
-      - name: Run both offline verifiers
-        working-directory: source
+          umask 077
+          mkdir "$RUNNER_TEMP/report"
+          exec >"$RUNNER_TEMP/report/run.log" 2>&1
+          unset GITHUB_PATH GITHUB_ENV GITHUB_STEP_SUMMARY GITHUB_OUTPUT GITHUB_STATE
+          ulimit -c 0
+          df -h .
+          free -m
+          docker compose version
+          python3 -m venv "$RUNNER_TEMP/env"
+          export PATH="$RUNNER_TEMP/env/bin:$PATH"
+          python3 -m pip install -q pytest pytest-asyncio pyyaml pymysql httpx requests aiohttp websockets Pillow -r docker/admin/requirements.txt
+          export PYTHONPATH="$PWD:$PWD/tests:$PWD/bot_system:$PWD/tools/runners" PYTHONDONTWRITEBYTECODE=1
+          python3 -B -m pytest -q -p no:cacheprovider tests/test_datau_character.py tools/runners/tests/test_datau_live.py
+          python3 -Bu tools/runners/datau_live.py --stack "$STACK" --assisted --evidence "$RUNNER_TEMP/report/attempt"
+      - name: Seal results
+        id: seal
+        if: always() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update -qq >"$RUNNER_TEMP/packages.log" 2>&1
-          sudo apt-get install -y libmariadb-dev uuid-dev >>"$RUNNER_TEMP/packages.log" 2>&1
-          export JX6_TEST_PYTHON="$(command -v python)"
-          export JX6_NATIVE_BUILD_DIR="$RUNNER_TEMP/native-build"
-          cargo fetch --locked --manifest-path rust-backend/Cargo.toml >"$RUNNER_TEMP/deps.log" 2>&1
-          for mode in ${{ matrix.mode }}; do
-            options=()
-            if [[ "$mode" == full ]]; then options+=(--full); fi
-            output="$RUNNER_TEMP/$mode.log"
-            result=0
-            ./scripts/verify_bot_autonomy.sh "${options[@]}" --clean-disk --evidence-dir "$RUNNER_TEMP/$mode" >"$output" 2>&1 || result=$?
-            echo "$mode exited $result"
-            if [[ "$result" != 0 ]]; then
-              python - "$output" <<'PY'
-          import hashlib, re, sys
-          from pathlib import Path
-          lines = Path(sys.argv[1]).read_text(errors='replace').splitlines()
-          categories = re.compile(r'fatal error:|error:|undefined reference|No such file|conflicting declaration|undeclared|not declared|has no member|was not declared|incomplete type|invalid conversion|cannot bind|ambiguous|cannot find|static assertion failed|AssertionError|Assertion |Segmentation fault|Aborted|Killed|exit status [0-9]+|Permission denied|No space left|timed out|[0-9]+ failed|panicked at')
-          locations = re.compile(r'[.](?:rs|py|cpp|hpp|h|cc|c):[0-9]+(?::[0-9]+)?')
-          levels = [i for i in range(1,len(lines)-1) if lines[i].startswith('  ') and lines[i-1].startswith('==========') and lines[i+1].startswith('==========')]
-          print('Completed sections',max(0,len(levels)-1))
-          tools = re.compile(r'error:|FAILED|AssertionError|ImportError|KeyError|FileNotFoundError|ValueError|AttributeError|RuntimeError|TypeError|ModuleNotFoundError|PermissionError|TimeoutError|not found|No such file|No space left|panicked|[0-9]+ (?:passed|failed|errors|skipped)|[Ee]rror [0-9]+|SIG[A-Z]{3,5}|undefined reference|failed to run|killed|not installed|requires|mismatch|unexpected|does not match|missing|[Rr]efuse|[Ii]nvalid|stale|[Dd]iffer|Traceback|^E +assert|^E +[+><!=-]+')
-          def summarize(lines):
-              for line in lines[-25:]:
-                  files = re.findall(r'([a-zA-Z0-9_]+\.(?:cpp|py|rs|cc|c|sh|lua))\b',line)
-                  sequence = re.findall(r'(?::|line )([0-9]{1,6})\b',line)
-                  print('detail',hashlib.sha256(line.encode()).hexdigest()[:12],[hashlib.sha256(name.encode()).hexdigest()[:12] for name in files][:3],sequence[:4],[x.strip() for x in tools.findall(line)][:6])
-          summarize(lines)
-          for name in Path('/').joinpath(__import__('os').environ['JX6_NATIVE_BUILD_DIR']).glob('datau.*/*.log'):
-              tail = name.read_text(errors='replace').splitlines()[-32:]
-              print('test log',hashlib.sha256(name.name.encode()).hexdigest()[:12],len(tail))
-              if any('failed' in l and '0 failed' not in l or 'Traceback' in l for l in tail):
-                  summarize(tail)
-          failures = [l for l in lines if categories.search(l)]
-          print('Failure records',len(failures))
-          for line in failures[:8]+failures[-8:]:
-              identifiers = re.findall(r'([a-zA-Z0-9_]+\.(?:cpp|py|rs|cc|c)):\d+',line)
-              print('source checksums', [hashlib.sha256(name.encode()).hexdigest()[:12] for name in identifiers][:3])
-              print('category', [m.group(0) if not m.group(0).startswith('Assertion ') else 'assert' for m in categories.finditer(line)][:4], locations.findall(line)[:4])
-          print('Final locations',locations.findall('\n'.join(lines[-40:]))[-10:])
-          PY
-            fi
-            grep -Eo '[0-9]+ (failed|passed|errors?|skipped|WORLD cases|paired cases)|error\[E[0-9]+\]|[.](rs|cpp|py):[0-9]+(:[0-9]+)?|ModuleNotFoundError|ImportError|AssertionError|PermissionError|FileNotFoundError|TimeoutError|panicked|fatal error:|undefined reference|No such file|BLOCKED' "$output" | sort | uniq -c | tail -40 || true
-            grep -Eo '^simulation (x64|rust) (world_activity|navigation|death|training|sect|advanced|datau|tongkim|ctc|boss|resupply|pvp|team|fengling|liendau|vuotai) (FAIL|PASS|BLOCKED)|pytest exited [0-9]+|pytest timed out|[0-9]+/[0-9]+ Rust replay cases' "$output" || true
-            if [[ "$result" != 0 && -d "$RUNNER_TEMP/$mode" ]]; then
-              find "$RUNNER_TEMP/$mode" -name '*.log' -exec cat {} + | grep -Eo 'error\[E[0-9]+\]|[.](py|rs|h|cpp):[0-9]+(:[0-9]+)?|AssertionError|ModuleNotFoundError|ImportError|FileNotFoundError|TimeoutError|ValueError|KeyError|PermissionError|NameError|TypeError|RuntimeError|AttributeError|[0-9]+ (skipped|failed|errors?)|not found|No such file|panicked|[0-9]+ ignored|timed out|unrecognized arguments' | sort | uniq -c | tail -40 || true
-            fi
-            test "$result" = 0
-            grep -Fqc 'ALL REQUESTED VERIFICATION CHECKS PASSED' "$output"
-          done
+          umask 077
+          cat > "$RUNNER_TEMP/public.crt" <<'CERT'
+          -----BEGIN CERTIFICATE-----
+          MIID3jCCAkagAwIBAgIUcKXTEOCu3yUDW8kXPb4//1rxTqwwDQYJKoZIhvcNAQEL
+          BQAwDzENMAsGA1UEAwwEVGVzdDAeFw0yNjEyMzAwMzQ4MDRaFw0yNzAxMTMwMzQ4
+          MDRaMA8xDTALBgNVBAMMBFRlc3QwggGiMA0GCSqGSIb3DQEBAQUAA4IBjwAwggGK
+          AoIBgQDJ7kC13vC1Xvbxu0/m4lhF1LQkulONSIJIzzxyOj3TG/ojK8DHOGUPRnDz
+          BQp91fmROTL69ayvW0KoZN/lNXV4mYDbEGqBMPLXhRT2Tv/OPQMJ9sChdcwlkvh9
+          WZToPpnuw2tjpjtPaj4oxe7bdYNttBf7UKmh9P0S+1jV/YEhPBZus5ZNNF1XLaGB
+          vpM30gU27RQg6S7QcIL1jRgaAK/eDWf8wQRC5IF9lC84K2tR7ADzwRaKhuggzFUJ
+          WOv4P+tV98Tn9qQVcMsvVgxLlNcRKOdUvHekOuZKw1ir/SNW1zPaGDnjorZCAs27
+          F3mFRGc0jFtykb47bTHR/aekw49BOt98LyASVSqlvj6o9eMoeYO0Xt0+y7DptdgB
+          7G3VQaLbseiSJ7vRO7pA0v6Rn/AM/AoLKuA0R3Rb2Hl/M2Ie3DlYWjegJY9As5zp
+          V7e2wMpqnWEhPcuwonn/XcOV6VljW8s+vQFD6G6dsH3HIf/2OMSiDC7kbrdeLlM6
+          CZhXxGsCAwEAAaMyMDAwHQYDVR0OBBYEFBRZos3mzQpjWtRqkGHC0bWA3m59MA8G
+          A1UdEwEB/wQFMAMBAf8wDQYJKoZIhvcNAQELBQADggGBAE9jpqMk/5vZx3JdFv65
+          pDhvOOwBMiTu8pYvpXjGaKHBWQ1meGnpphcNHCjPf1CNtXGjclydGncflKfIynlg
+          iOiyKacyxBjsmW0We+InnneeCMvFtUt05om5BhzD8is1tGZgp8uy8Mq0S2/qeouB
+          plmBbFD/cwLlr1t3kLAzYhaX0UITTx7zj+P7XqxJj3865w5SQgjAkP6HfVR6crcy
+          pg/GfnYs/F8I0c0DLGk5glD5HW8CiJtSAc3DfwlcrU/sB6MMyPu/abI+/wjIbGVF
+          xV1JsMgLWzrIHREYRaHpZdsmqRPHSI8lb/8URPJbKR4q+Lo0MoBrQvbpOt6rFbH8
+          tLfdscpY91rBVhiO7JZePRWObwV9nx7gOCg9jjAv80C3bczZymrlubRPMJ+QYBKO
+          SuI985J+3XY6OFLd++B3F9RVBAK7NACx2R1Od6zjQ3pdkxmCXYpV3b5os9v1n1hg
+          4vPo8Hp5PM7aEQYP06LGz7J9Rrlemoa2vsExmv2qAy6lxg==
+          -----END CERTIFICATE-----
+          CERT
+          tar -C "$RUNNER_TEMP/report" -czf - . | openssl cms -encrypt -binary -aes-256-gcm -outform DER -out "$RUNNER_TEMP/report.cms" "$RUNNER_TEMP/public.crt"
+          test -s "$RUNNER_TEMP/report.cms"
+      - uses: actions/upload-artifact@v4
+        if: always() && steps.seal.outcome == 'success'
+        with:
+          name: live-${{ matrix.stack }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/report.cms
+          retention-days: 1
+          if-no-files-found: error
