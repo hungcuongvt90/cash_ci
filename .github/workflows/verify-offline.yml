@@ -1,0 +1,126 @@
+name: Temporary offline verification
+on:
+  push:
+    branches: ['ci/verify-7faef71098ac']
+permissions: {}
+jobs:
+  verify:
+    if: >-
+      github.repository == 'hungcuongvt90/cash_ci' && github.ref == 'refs/heads/ci/verify-7faef71098ac' &&
+      github.run_attempt == 1 && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [rules, backend, simulation, contracts]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      SUITE: ${{ matrix.suite }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: Prepare isolated toolchains
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends libmariadb-dev uuid-dev libssl-dev pkg-config libturbojpeg clang libc++-dev libc++abi-dev ninja-build gdb
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/python" -m pip install -q pytest pytest-asyncio PyYAML requests Pillow PyMySQL==1.1.1 fastapi==0.115.6 uvicorn==0.34.0 cryptography==44.0.0 httpx
+          echo "$RUNNER_TEMP/venv/bin" >> "$GITHUB_PATH"
+          if [[ "$SUITE" =~ ^(rules|backend|simulation)$ ]]; then
+            rustup toolchain install 1.100.0 --profile minimal --component rustfmt,clippy
+            echo "RUSTUP_TOOLCHAIN=1.100.0" >> "$GITHUB_ENV"
+          fi
+
+      - name: Fetch private base with read-only credentials
+        env:
+          GH_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          PIN: ${{ secrets.PARITY_AA62AC721A_SETUP }}
+        run: |
+          exec >/dev/null 2>&1
+          set -euo pipefail
+          umask 077
+          settings="$RUNNER_TEMP/inputs"
+          printf %s "$PIN" | base64 -d > "$settings"
+          echo "49ce461b6b4d333185d17678818d34b1aa1d55977ac58cb4720aa121a9d27ab3  $settings" | sha256sum -c -
+          tail -n +4 "$settings" > "$RUNNER_TEMP/public.crt"
+          repo=hungcuongvt90/jx6_linux
+          test -n "$GH_TOKEN"
+          test "$(gh api "repos/$repo" --jq .private)" = true
+          git init -q source
+          cd source
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            fetch --quiet --no-tags --depth=1 "https://github.com/$repo.git" "$(head -n1 "$settings")"
+          test "$(git rev-parse FETCH_HEAD)" = "$(head -n1 "$settings")"
+          git update-ref --no-deref HEAD "$(git rev-parse FETCH_HEAD)"
+          git read-tree HEAD
+          if test "$SUITE" = simulation; then
+          GIT_TERMINAL_PROMPT=0 git -c credential.helper= -c 'credential.helper=!gh auth git-credential' \
+            fetch --quiet --no-tags --depth=1 "https://github.com/$repo.git" "$(sed -n '3p' "$settings")"
+            test "$(git rev-parse FETCH_HEAD)" = "$(sed -n '3p' "$settings")"
+          fi
+          unset GH_TOKEN
+
+      - name: Reconstruct and verify the frozen tree
+        env:
+          BLOCK_00: ${{ secrets.PARITY_AA62AC721A_00 }}
+          BLOCK_01: ${{ secrets.PARITY_AA62AC721A_01 }}
+          BLOCK_02: ${{ secrets.PARITY_AA62AC721A_02 }}
+        working-directory: source
+        run: |
+          exec >/dev/null 2>&1
+          set -euo pipefail
+          umask 077
+          patch="$RUNNER_TEMP/input.patch"
+          for ((i=0; i<3; ++i)); do
+            printf -v key 'BLOCK_%02d' "$i"
+            test -n "${!key}"
+            printf '%s' "${!key}"
+            unset "$key"
+          done | base64 -d | gzip -dc > "$patch"
+          echo "f614b950a0a077370482a4589071b335d111e494812f1e0bd71295da8ec984cb  $patch" | sha256sum -c -
+          git apply --cached --binary --whitespace=nowarn "$patch"
+          test "$(git write-tree)" = "$(sed -n '2p' "$RUNNER_TEMP/inputs")"
+          git checkout-index -a
+          git diff --quiet
+          rm -- "$patch"
+
+      - name: Run pinned checks without repository credentials
+        id: tests
+        env:
+          CHECK: ${{ secrets.PARITY_AA62AC721A_CHECK }}
+        working-directory: source
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir "$RUNNER_TEMP/reports"
+          exec > "$RUNNER_TEMP/reports/verification.log" 2>&1
+          trap 'echo "$?" > "$RUNNER_TEMP/reports/result"' EXIT
+          printf %s "$CHECK" | base64 -d > "$RUNNER_TEMP/check.sh"
+          unset CHECK GITHUB_OUTPUT GITHUB_PATH GITHUB_ENV GITHUB_STEP_SUMMARY GITHUB_STATE
+          echo "f041a2f44fca7da1be3392b5852d056a1ab735ab285b260a56a1aeff736ce0c8  $RUNNER_TEMP/check.sh" | sha256sum -c -
+          bash "$RUNNER_TEMP/check.sh"
+
+      - name: Encrypt diagnostics
+        id: seal
+        if: always() && (steps.tests.outcome == 'success' || steps.tests.outcome == 'failure')
+        run: |
+          exec >/dev/null 2>&1
+          set -euo pipefail
+          umask 077
+          cd "$RUNNER_TEMP/reports"
+          test -s result
+          find . -type f ! -path ./SHA256SUMS -print0 | LC_ALL=C sort -z | xargs -0 sha256sum > SHA256SUMS
+          tar -czf - . | openssl cms -encrypt -binary -aes-256-gcm -outform DER -out "$RUNNER_TEMP/report.cms" "$RUNNER_TEMP/public.crt"
+          test -s "$RUNNER_TEMP/report.cms"
+
+      - name: Retain only encrypted evidence
+        if: always() && steps.seal.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: offline-${{ matrix.suite }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/report.cms
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 1
