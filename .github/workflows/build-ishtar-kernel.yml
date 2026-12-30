@@ -13,7 +13,7 @@ permissions: {}
 
 concurrency:
   group: ishtar-kernel
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   build:
