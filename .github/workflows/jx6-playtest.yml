@@ -17,7 +17,7 @@ jobs:
       - name: Check private revision
         shell: bash
         env:
-          PIN: 73a5a66e1cbe890260af6a55ca4ed76f2c4f5b07
+          PIN: c1372bbbef4a534e91db83334994f65194d2f9c3
           READ_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
         run: |
           set -euo pipefail
@@ -54,7 +54,7 @@ jobs:
           export PATH="$RUNNER_TEMP/env/bin:$PATH"
           python3 -m pip install -q pytest pytest-asyncio pyyaml pymysql httpx requests aiohttp websockets Pillow -r docker/admin/requirements.txt
           export PYTHONPATH="$PWD:$PWD/tests:$PWD/bot_system:$PWD/tools/runners" PYTHONDONTWRITEBYTECODE=1
-          python3 -B -m pytest -q -p no:cacheprovider tests/test_datau_character.py tools/runners/tests/test_datau_live.py
+          python3 -B -m pytest -q -p no:cacheprovider tests/test_datau_character.py tools/runners/tests/test_datau_live.py bot_system/tests/test_datau_live_progress.py bot_system/tests/test_datau_live_observations.py
           python3 -Bu tools/runners/datau_live.py --stack "$STACK" --assisted --evidence "$RUNNER_TEMP/report/attempt"
       - name: Seal results
         id: seal
