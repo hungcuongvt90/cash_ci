@@ -1,5 +1,5 @@
 name: Bot tests
-run-name: Isolated gameplay / ${{ github.run_number }}
+run-name: Linux verification / ${{ github.run_number }}
 on:
   push:
     branches: [ci/datau-playtest-d41c60753c]
@@ -12,12 +12,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        stack: [x64, rust]
+        stack: [rust]
     steps:
       - name: Check private revision
         shell: bash
         env:
-          PIN: c1372bbbef4a534e91db83334994f65194d2f9c3
+          PIN: 3492e509afd63ec78daa2eaa0ddec114cdeee292
           READ_TOKEN: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
         run: |
           set -euo pipefail
@@ -34,7 +34,7 @@ jobs:
           unset READ_TOKEN
           git checkout --quiet --detach FETCH_HEAD
           test "$(git rev-parse HEAD)" = "$PIN"
-      - name: Build and verify a disposable stack
+      - name: Verify disposable build inputs
         id: test
         working-directory: source
         shell: bash
@@ -49,13 +49,14 @@ jobs:
           ulimit -c 0
           df -h .
           free -m
-          docker compose version
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq uuid-dev libmariadb-dev libssl-dev pkg-config
+          rustup toolchain install 1.100.0 --profile minimal
+          export RUSTUP_TOOLCHAIN=1.100.0
           python3 -m venv "$RUNNER_TEMP/env"
           export PATH="$RUNNER_TEMP/env/bin:$PATH"
-          python3 -m pip install -q pytest pytest-asyncio pyyaml pymysql httpx requests aiohttp websockets Pillow -r docker/admin/requirements.txt
-          export PYTHONPATH="$PWD:$PWD/tests:$PWD/bot_system:$PWD/tools/runners" PYTHONDONTWRITEBYTECODE=1
-          python3 -B -m pytest -q -p no:cacheprovider tests/test_datau_character.py tools/runners/tests/test_datau_live.py bot_system/tests/test_datau_live_progress.py bot_system/tests/test_datau_live_observations.py
-          python3 -Bu tools/runners/datau_live.py --stack "$STACK" --assisted --evidence "$RUNNER_TEMP/report/attempt"
+          python3 -m pip install -q pytest pytest-asyncio PyYAML requests Pillow PyMySQL cryptography httpx
+          bash scripts/verify_release_candidate.sh
       - name: Seal results
         id: seal
         if: always() && (steps.test.outcome == 'success' || steps.test.outcome == 'failure')
