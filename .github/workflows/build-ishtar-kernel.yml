@@ -1,0 +1,151 @@
+name: Kernel build
+run-name: Kernel build
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - .github/workflows/build-ishtar-kernel.yml
+      - kernel-request.json
+
+permissions: {}
+
+concurrency:
+  group: ishtar-kernel
+  cancel-in-progress: false
+
+jobs:
+  build:
+    if: github.ref == 'refs/heads/master' && github.actor == github.repository_owner && github.triggering_actor == github.repository_owner
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout build request
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Validate pinned request
+        id: request
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json, os, re
+          from pathlib import Path
+          request = json.loads(Path('kernel-request.json').read_text())
+          assert set(request) == {'request', 'revision', 'recipient_certificate'}
+          assert re.fullmatch('[0-9a-f]{32}', request['request'])
+          assert re.fullmatch('[0-9a-f]{40}', request['revision'])
+          cert = request['recipient_certificate']
+          assert len(cert) < 8192 and cert.startswith('-----BEGIN CERTIFICATE-----\n')
+          assert cert.endswith('-----END CERTIFICATE-----\n')
+          Path(os.environ['RUNNER_TEMP'], 'recipient.pem').write_text(cert)
+          with open(os.environ['GITHUB_OUTPUT'], 'a') as stream:
+              print('revision=' + request['revision'], file=stream)
+              print('request=' + request['request'], file=stream)
+          PY
+          openssl x509 -in "$RUNNER_TEMP/recipient.pem" -noout
+
+      - name: Checkout pinned private port source
+        uses: actions/checkout@v4
+        with:
+          repository: hungcuongvt90/ishtar_port
+          ref: ${{ steps.request.outputs.revision }}
+          token: ${{ secrets.SOURCE_REPO_READ_TOKEN }}
+          path: source
+          persist-credentials: false
+
+      - name: Build exact kernel and verify complete ABI
+        id: build
+        continue-on-error: true
+        shell: bash
+        env:
+          EXPECTED_REVISION: ${{ steps.request.outputs.revision }}
+        run: |
+          set -euo pipefail
+          umask 077
+          attempt="$RUNNER_TEMP/kernel-attempt"
+          mkdir "$attempt"
+          exec >"$attempt/runner.log" 2>&1
+          test "$(git -C source rev-parse HEAD)" = "$EXPECTED_REVISION"
+          printf '%s\n' "$EXPECTED_REVISION" > "$attempt/source-revision"
+          # This is a fresh hosted runner. Free unused bundled SDKs for the
+          # full-LTO object tree and temporary swap; no project files are removed.
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /opt/hostedtoolcache /usr/local/share/boost
+          df -h
+          free -h
+          sudo fallocate -l 24G "$attempt/build.swap"
+          sudo chmod 600 "$attempt/build.swap"
+          sudo mkswap "$attempt/build.swap"
+          sudo swapon "$attempt/build.swap"
+          python3 - "$attempt" <<'PY'
+          import json, subprocess, sys
+          from pathlib import Path
+          pins = json.loads(Path('source/kernel/inputs.json').read_text())
+          urls = {
+              'common.tar.gz': 'https://android.googlesource.com/kernel/common/+archive/' + pins['commit'] + '.tar.gz',
+              'clang.tar.gz': 'https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/'
+                  + pins['clang_commit'] + '/' + pins['clang_directory'] + '.tar.gz',
+          }
+          for name, url in urls.items():
+              subprocess.run(['curl', '--fail', '--location', '--retry', '5', '--retry-all-errors',
+                  '--output', str(Path(sys.argv[1], name)), url], check=True)
+          PY
+          sh source/kernel_build.sh "$attempt/common.tar.gz" "$attempt/clang.tar.gz" "$attempt/output"
+
+      - name: Encrypt build result
+        if: always() && steps.request.outcome == 'success'
+        id: result
+        shell: bash
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+        run: |
+          set -euo pipefail
+          umask 077
+          attempt="$RUNNER_TEMP/kernel-attempt"
+          bundle="$RUNNER_TEMP/kernel-result"
+          mkdir "$bundle"
+          printf '%s\n' "$BUILD_OUTCOME" > "$bundle/outcome"
+          for name in runner.log source-revision; do
+            if test -f "$attempt/$name"; then cp "$attempt/$name" "$bundle/$name"; fi
+          done
+          mkdir "$bundle/output"
+          # Export only reviewed outputs and logs. The compiler's generated
+          # private module signing key never leaves its build volume.
+          for name in Image Module.symvers System.map .config patches.json verified.json setup.log build.log; do
+            if test -f "$attempt/output/$name"; then cp "$attempt/output/$name" "$bundle/output/$name"; fi
+          done
+          (cd "$bundle" && find . -type f ! -name SHA256SUMS -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS)
+          tar -C "$bundle" -czf "$RUNNER_TEMP/result.tar.gz" .
+          openssl cms -encrypt -binary -aes-256-gcm -outform DER \
+            -recip "$RUNNER_TEMP/recipient.pem" -keyopt rsa_padding_mode:oaep -keyopt rsa_oaep_md:sha256 \
+            -in "$RUNNER_TEMP/result.tar.gz" -out "$RUNNER_TEMP/result.cms"
+          (cd "$RUNNER_TEMP" && sha256sum result.cms > result.cms.sha256)
+
+      - name: Publish encrypted result
+        if: always() && steps.result.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REQUEST_ID: ${{ steps.request.outputs.request }}
+        run: |
+          set -euo pipefail
+          gh release create "kernel-$REQUEST_ID-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" \
+            --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --prerelease \
+            --title "Encrypted kernel build $REQUEST_ID" \
+            --notes 'Encrypted build outputs and diagnostics. The decryption key stays with the requester.' \
+            "$RUNNER_TEMP/result.cms" "$RUNNER_TEMP/result.cms.sha256"
+
+      - name: Require successful kernel verification
+        if: always()
+        shell: bash
+        env:
+          BUILD_OUTCOME: ${{ steps.build.outcome }}
+          RESULT_OUTCOME: ${{ steps.result.outcome }}
+        run: |
+          test "$BUILD_OUTCOME" = success
+          test "$RESULT_OUTCOME" = success
